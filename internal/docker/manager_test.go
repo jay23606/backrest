@@ -60,7 +60,7 @@ func newFakeDockerServer(state *fakeDockerState) *httptest.Server {
 			return
 		}
 
-		switch r.URL.Path {
+		switch reqPath := stripAPIVersion(r.URL.Path); reqPath {
 		case "/version":
 			_, _ = w.Write([]byte(`{"Version":"29.0.0"}`))
 		case "/events":
@@ -108,8 +108,8 @@ func newFakeDockerServer(state *fakeDockerState) *httptest.Server {
 			state.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(list)
 		default:
-			if len(r.URL.Path) > len("/containers/") {
-				rest := r.URL.Path[len("/containers/"):]
+			if len(reqPath) > len("/containers/") {
+				rest := reqPath[len("/containers/"):]
 				if idx := bytes.Index([]byte(rest), []byte("/json")); idx != -1 {
 					idOrName := rest[:idx]
 					state.mu.Lock()

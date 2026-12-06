@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +17,8 @@ import (
 	"github.com/garethgeorge/backrest/internal/orchestrator/logging"
 	"github.com/garethgeorge/backrest/internal/orchestrator/tasks"
 )
+
+var hookAPIVersionPrefix = regexp.MustCompile(`^/v\d+\.\d+`)
 
 type hookTestContainer struct {
 	id      string
@@ -38,14 +41,15 @@ func (s *fakeHookDockerServer) handler() http.HandlerFunc {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
-		s.calls = append(s.calls, r.Method+" "+r.URL.Path)
+		reqPath := hookAPIVersionPrefix.ReplaceAllString(r.URL.Path, "")
+		s.calls = append(s.calls, r.Method+" "+reqPath)
 		if s.forbidAll && r.Method == http.MethodPost {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"message":"read-only socket"}`))
 			return
 		}
 
-		rest := strings.TrimPrefix(r.URL.Path, "/containers/")
+		rest := strings.TrimPrefix(reqPath, "/containers/")
 		parts := strings.SplitN(rest, "/", 2)
 		if len(parts) != 2 {
 			w.WriteHeader(http.StatusNotFound)

@@ -2,43 +2,44 @@ package docker
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"testing"
-	"time"
 )
+
+var apiVersionSegment = regexp.MustCompile(`/v\d+\.\d+(/|$)`)
+
+func stripAPIVersion(p string) string {
+	return apiVersionSegment.ReplaceAllString(p, "$1")
+}
 
 func TestClientReadOnlyEndpoints(t *testing.T) {
 	var seenMethods []string
 	var seenPaths []string
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqPath := stripAPIVersion(r.URL.Path)
 		seenMethods = append(seenMethods, r.Method)
-		seenPaths = append(seenPaths, r.URL.RequestURI())
+		seenPaths = append(seenPaths, reqPath)
 		if r.Method != http.MethodGet {
 			t.Fatalf("unexpected non-GET HTTP method %s", r.Method)
 		}
 
-		switch r.URL.Path {
+		switch reqPath {
 		case "/version":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"Version":"29.9.3","ApiVersion":"1.48","Os":"linux","Arch":"amd64"}`))
 		case "/containers/json":
-			if r.URL.Query().Get("all") != "true" {
-				t.Fatalf("expected all=true, got %q", r.URL.RawQuery)
+			if got := r.URL.Query().Get("all"); got != "1" && got != "true" {
+				t.Fatalf("expected all=1 or true, got %q", r.URL.RawQuery)
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`[{"Id":"abcdef1234567890","Names":["/pg"],"Image":"postgres:16","State":"running","Status":"Up 2 hours"}]`))
@@ -104,27 +105,24 @@ func TestClientReadOnlyEndpoints(t *testing.T) {
 
 func TestClientWatchContainerEvents(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/events" {
+		switch stripAPIVersion(r.URL.Path) {
+		case "/events":
 			if r.Method != http.MethodGet {
 				t.Fatalf("expected GET on /events, got %s", r.Method)
 			}
-			var filters map[string][]string
+			var filters map[string]map[string]bool
 			if err := json.Unmarshal([]byte(r.URL.Query().Get("filters")), &filters); err != nil {
 				t.Fatalf("invalid filters query: %v", err)
 			}
-			if len(filters["type"]) != 1 || filters["type"][0] != "container" {
+			if !filters["type"]["container"] {
 				t.Fatalf("unexpected container event filter: %+v", filters)
 			}
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("{\"Type\":\"container\",\"Action\":\"start\"}\n\n{\"Type\":\"container\",\"Action\":\"die\"}\n"))
-			return
+		default:
+			w.WriteHeader(http.StatusNotFound)
 		}
-		if r.URL.Path == "/forbidden/events" {
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"message":"forbidden"}`))
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer srv.Close()
 
@@ -143,7 +141,13 @@ func TestClientWatchContainerEvents(t *testing.T) {
 		t.Fatalf("expected 2 events delivered, got %d", count)
 	}
 
-	forbiddenClient := NewClientWithHTTP(srv.Client(), srv.URL+"/forbidden")
+	forbiddenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"forbidden"}`))
+	}))
+	defer forbiddenSrv.Close()
+
+	forbiddenClient := NewClientWithHTTP(forbiddenSrv.Client(), forbiddenSrv.URL)
 	err = forbiddenClient.WatchContainerEvents(context.Background(), nil)
 	if !errors.Is(err, ErrEventsUnsupported) {
 		t.Fatalf("expected ErrEventsUnsupported on 403, got %v", err)
@@ -155,7 +159,7 @@ func TestClientLifecycleEndpoints(t *testing.T) {
 		if r.Method != http.MethodPost {
 			t.Fatalf("expected POST, got %s", r.Method)
 		}
-		switch r.URL.Path {
+		switch stripAPIVersion(r.URL.Path) {
 		case "/containers/pg/stop":
 			if got := r.URL.Query().Get("t"); got != "15" {
 				t.Fatalf("expected stop timeout 15, got %q", got)
@@ -209,18 +213,25 @@ func TestNewClientFromEnvUnixSocket(t *testing.T) {
 
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/version" {
+			switch stripAPIVersion(r.URL.Path) {
+			case "/_ping":
+				w.Header().Set("API-Version", "1.48")
+				w.WriteHeader(http.StatusOK)
+			case "/version":
+				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"Version":"27.0.0"}`))
-				return
+			default:
+				w.WriteHeader(http.StatusNotFound)
 			}
-			w.WriteHeader(http.StatusNotFound)
 		}),
 	}
 	go func() { _ = srv.Serve(ln) }()
 	defer srv.Close()
 
 	t.Setenv("DOCKER_HOST", "unix://"+sockPath)
+	t.Setenv("DOCKER_TLS_VERIFY", "")
 	client := NewClientFromEnv()
+	defer func() { _ = client.Close() }()
 	ver, err := client.Ping(context.Background())
 	if err != nil {
 		t.Fatalf("Ping over unix socket failed: %v", err)
@@ -230,13 +241,13 @@ func TestNewClientFromEnvUnixSocket(t *testing.T) {
 	}
 }
 
-func TestNewClientFromEnvTLSAndSchemes(t *testing.T) {
-	t.Run("rejects unsupported scheme", func(t *testing.T) {
-		t.Setenv("DOCKER_HOST", "ssh://user@example.com")
+func TestNewClientFromEnvErrors(t *testing.T) {
+	t.Run("rejects invalid DOCKER_HOST", func(t *testing.T) {
+		t.Setenv("DOCKER_HOST", "bad-host")
 		t.Setenv("DOCKER_TLS_VERIFY", "")
 		client := NewClientFromEnv()
 		if _, err := client.Ping(context.Background()); err == nil {
-			t.Fatal("expected error for unsupported ssh:// DOCKER_HOST")
+			t.Fatal("expected error for invalid DOCKER_HOST")
 		}
 	})
 
@@ -245,51 +256,10 @@ func TestNewClientFromEnvTLSAndSchemes(t *testing.T) {
 		t.Setenv("DOCKER_TLS_VERIFY", "1")
 		t.Setenv("DOCKER_CERT_PATH", t.TempDir())
 		client := NewClientFromEnv()
-		if client.initErr == nil {
-			t.Fatal("expected initErr when DOCKER_TLS_VERIFY=1 has missing ca.pem")
+		if _, err := client.Ping(context.Background()); err == nil {
+			t.Fatal("expected error when DOCKER_TLS_VERIFY=1 has missing certs")
 		}
 	})
-
-	t.Run("switches tcp to https when valid ca.pem present", func(t *testing.T) {
-		certDir := t.TempDir()
-		writeSelfSignedCA(t, filepath.Join(certDir, "ca.pem"))
-
-		t.Setenv("DOCKER_HOST", "tcp://docker.example:2376")
-		t.Setenv("DOCKER_TLS_VERIFY", "1")
-		t.Setenv("DOCKER_CERT_PATH", certDir)
-		client := NewClientFromEnv()
-		if client.initErr != nil {
-			t.Fatalf("unexpected initErr: %v", client.initErr)
-		}
-		if client.baseURL != "https://docker.example:2376" {
-			t.Fatalf("expected https baseURL, got %q", client.baseURL)
-		}
-	})
-}
-
-func writeSelfSignedCA(t *testing.T, path string) {
-	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "test-ca"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(time.Hour),
-		KeyUsage:              x509.KeyUsageCertSign,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	if err := os.WriteFile(path, pemBytes, 0644); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestHelpers(t *testing.T) {
