@@ -153,13 +153,53 @@ func validatePlan(plan *v1.Plan, repos map[string]*v1.Repo) error {
 		}
 	}
 
-	if len(plan.Paths) == 0 && len(plan.BackupFlags) == 0 {
+	if len(plan.Paths) == 0 && len(plan.BackupFlags) == 0 && plan.GetDocker() == nil {
 		err = multierror.Append(err, fmt.Errorf("at least one path is required (unless backup_flags supplies paths, e.g. --files-from or --stdin-from-command)"))
 	}
 	for idx, p := range plan.Paths {
 		if p == "" {
 			err = multierror.Append(err, fmt.Errorf("path[%d] cannot be empty", idx))
 		}
+	}
+
+	if d := plan.GetDocker(); d != nil {
+		if len(d.Containers) == 0 {
+			err = multierror.Append(err, errors.New("docker.containers must not be empty"))
+		}
+		seenContainers := make(map[string]struct{}, len(d.Containers))
+		for i, target := range d.Containers {
+			if target == nil {
+				err = multierror.Append(err, fmt.Errorf("docker.containers[%d] must not be null", i))
+				continue
+			}
+			name := strings.TrimPrefix(strings.TrimSpace(target.ContainerName), "/")
+			if name == "" {
+				err = multierror.Append(err, fmt.Errorf("docker.containers[%d].container_name is required", i))
+			} else {
+				target.ContainerName = name
+				if _, dup := seenContainers[name]; dup {
+					err = multierror.Append(err, fmt.Errorf("duplicate docker container %q", name))
+				}
+				seenContainers[name] = struct{}{}
+			}
+			if !target.AutoSyncMounts && len(target.MountDestinations) == 0 {
+				err = multierror.Append(err, fmt.Errorf("docker.containers[%s]: at least one mount destination is required when auto_sync_mounts is disabled", name))
+			}
+			slices.Sort(target.MountDestinations)
+			slices.Sort(target.ExcludedMountDestinations)
+		}
+		slices.SortFunc(d.Containers, func(a, b *v1.DockerContainerTarget) int {
+			if a == nil && b == nil {
+				return 0
+			}
+			if a == nil {
+				return -1
+			}
+			if b == nil {
+				return 1
+			}
+			return strings.Compare(a.ContainerName, b.ContainerName)
+		})
 	}
 
 	if plan.Repo == "" {

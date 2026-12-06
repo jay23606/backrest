@@ -90,6 +90,7 @@ import * as m from "../paraglide/messages";
 import { Link } from "../components/ui/link";
 import { EmptyState } from "../components/ui/empty-state";
 import { ColorModeButton } from "../components/ui/color-mode";
+import { SidebarContainersSection } from "../features/containers/SidebarContainersSection";
 
 const spin = keyframes`
   from { transform: rotate(0deg); }
@@ -269,7 +270,7 @@ const PlanViewContainer = () => {
   );
 };
 
-const SidebarNavRow = ({
+export const SidebarNavRow = ({
   pl = 9,
   icon,
   typeLabel,
@@ -647,10 +648,19 @@ export const SidebarContent = ({ onClose }: { onClose?: () => void }) => {
     [config?.repos],
   );
 
+  const configPlans = config?.plans || [];
+  const regularPlans = useMemo(
+    () => configPlans.filter((p) => !p.docker),
+    [configPlans],
+  );
+  const containerPlans = useMemo(
+    () => configPlans.filter((p) => !!p.docker),
+    [configPlans],
+  );
+
   // Replicate getSidenavItems functionality with Chakra components
   if (!config) return null;
 
-  const configPlans = config.plans || [];
   const localRepos = (config.repos || []).filter((r) => !r.originInstanceId);
   const remoteRepos = (config.repos || []).filter((r) => !!r.originInstanceId);
   const authorizedClientKeyids = new Set(
@@ -671,7 +681,7 @@ export const SidebarContent = ({ onClose }: { onClose?: () => void }) => {
     >
       <AccordionRoot
         multiple
-        defaultValue={["plans", "repos", "authorized-clients"]}
+        defaultValue={["plans", "containers", "repos", "authorized-clients"]}
         variant="plain"
         lazyMount
         w="full"
@@ -724,7 +734,7 @@ export const SidebarContent = ({ onClose }: { onClose?: () => void }) => {
             >
               <FiPlus /> {m.app_menu_add_plan()}
             </Button>
-            {configPlans.map((plan) => (
+            {regularPlans.map((plan) => (
               <SidebarPlanItem
                 key={plan.id}
                 plan={plan}
@@ -741,6 +751,15 @@ export const SidebarContent = ({ onClose }: { onClose?: () => void }) => {
             ))}
           </AccordionItemContent>
         </AccordionItem>
+
+        {/* CONTAINERS SECTION */}
+        <SidebarContainersSection
+          containerPlans={containerPlans}
+          reposById={reposById}
+          isActive={isActive}
+          onNav={handleNav}
+          onClose={onClose}
+        />
 
         {/* REPOS SECTION */}
         <AccordionItem value="repos">
@@ -1233,7 +1252,8 @@ export const AuthenticationBoundary = ({
   return <>{children}</>;
 };
 
-const IconForResource = React.memo(({ selector }: { selector: OpSelector }) => {
+export const IconForResource = React.memo(
+  ({ selector }: { selector: OpSelector }) => {
   const status = useResourceStatus(selector);
   return iconForStatus(status);
 });

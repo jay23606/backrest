@@ -127,7 +127,21 @@ message Plan {
   repeated Hook hooks = 8 [json_name="hooks"]; // hooks to run on events for this plan.
   repeated string backup_flags = 10 [json_name="backup_flags"]; // extra flags to set when running a backup command.
   bool skip_if_unchanged = 13 [json_name="skipIfUnchanged"]; // skip the backup if no changes are detected.
+  DockerPlanConfig docker = 14 [json_name="docker"]; // optional: marks this plan as a Docker container backup plan.
   reserved 3, 6, 11; // deprecated
+}
+
+message DockerPlanConfig {
+  repeated DockerContainerTarget containers = 1 [json_name="containers"]; // Containers included in this backup plan.
+}
+
+message DockerContainerTarget {
+  string container_name = 1 [json_name="containerName"]; // Docker container name (without leading '/').
+  string compose_project = 2 [json_name="composeProject"]; // Optional Docker Compose project label.
+  string compose_service = 3 [json_name="composeService"]; // Optional Docker Compose service label.
+  repeated string mount_destinations = 4 [json_name="mountDestinations"]; // Explicit container mount destinations selected for backup (when auto_sync_mounts is false, or extra opt-in mounts when true).
+  repeated string excluded_mount_destinations = 5 [json_name="excludedMountDestinations"]; // Container mount destinations explicitly excluded when auto_sync_mounts is true.
+  bool auto_sync_mounts = 6 [json_name="autoSyncMounts"]; // When true, automatically include newly added eligible persistent mounts.
 }
 
 message CommandPrefix {
