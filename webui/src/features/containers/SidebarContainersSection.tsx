@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
-import { Box, Flex, Input, Text, chakra } from "@chakra-ui/react";
+import { Box, Flex, IconButton, Input, Text, chakra } from "@chakra-ui/react";
 import { clone, create } from "@bufbuild/protobuf";
-import { FiBox, FiChevronRight, FiPlus } from "react-icons/fi";
+import { FiBox, FiChevronRight, FiPlus, FiRefreshCw } from "react-icons/fi";
 import {
   ConfigSchema,
   DockerContainerTargetSchema,
@@ -56,7 +56,7 @@ export const SidebarContainersSection: React.FC<{
   onClose?: () => void;
 }> = ({ containerPlans, reposById, isActive, onNav, onClose }) => {
   const [config, setConfig] = useConfig();
-  const { available, error, containers } = useDockerContainers();
+  const { available, error, containers, loading } = useDockerContainers();
   const showModal = useShowModal();
   const [showUnprotected, setShowUnprotected] = useState(false);
   const [filterText, setFilterText] = useState("");
@@ -161,6 +161,21 @@ export const SidebarContainersSection: React.FC<{
     return null;
   }
 
+  const refreshButton = (
+    <IconButton
+      variant="ghost"
+      size="xs"
+      aria-label={m.containers_refresh()}
+      title={m.containers_refresh()}
+      disabled={loading}
+      aria-busy={loading}
+      onClick={() => void refreshDockerContainers(true)}
+      data-testid="sidebar-containers-refresh"
+    >
+      <FiRefreshCw />
+    </IconButton>
+  );
+
   return (
     <AccordionItem value="containers">
       <AccordionItemTrigger px={4} py={2} _hover={{ bg: "bg.muted" }}>
@@ -171,19 +186,21 @@ export const SidebarContainersSection: React.FC<{
       </AccordionItemTrigger>
       <AccordionItemContent pb={2}>
         {available && (
-          <Button
-            variant="ghost"
-            size="sm"
-            width="full"
-            justifyContent="flex-start"
-            _hover={{ bg: "bg.muted" }}
-            onClick={() => openNewPlanModal()}
-            pl={9}
-            mb={1}
-            data-testid="sidebar-add-container-plan"
-          >
-            <FiPlus /> {m.containers_add_plan()}
-          </Button>
+          <Flex align="center" gap={1} pr={2} mb={1}>
+            <Button
+              variant="ghost"
+              size="sm"
+              flex="1"
+              justifyContent="flex-start"
+              _hover={{ bg: "bg.muted" }}
+              onClick={() => openNewPlanModal()}
+              pl={9}
+              data-testid="sidebar-add-container-plan"
+            >
+              <FiPlus /> {m.containers_add_plan()}
+            </Button>
+            {refreshButton}
+          </Flex>
         )}
 
         {containerPlans.map((plan) => {
@@ -226,18 +243,25 @@ export const SidebarContainersSection: React.FC<{
         })}
 
         {!available && containerPlans.length > 0 && (
-          <Text
-            fontSize="xs"
-            color="fg.muted"
+          <Flex
+            align="center"
+            justify="space-between"
+            gap={1}
             pl={9}
-            pr={3}
+            pr={2}
             py={1}
-            data-testid="sidebar-docker-unavailable"
           >
-            {error
-              ? m.containers_daemon_error({ error })
-              : m.containers_daemon_unreachable()}
-          </Text>
+            <Text
+              fontSize="xs"
+              color="fg.muted"
+              data-testid="sidebar-docker-unavailable"
+            >
+              {error
+                ? m.containers_daemon_error({ error })
+                : m.containers_daemon_unreachable()}
+            </Text>
+            {refreshButton}
+          </Flex>
         )}
 
         {unprotected.length > 0 && (

@@ -438,4 +438,134 @@ describe("AddPlanModal multi-container Docker integration", () => {
     );
     expect(capturedRemotePlan).toBeDefined();
   });
+
+  it("shows a 0-direct-mounts warning banner with deduplicated mount hints and updates as mounts are toggled", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    const volumeHint =
+      "Mount /var/lib/docker/volumes:/var/lib/docker/volumes:ro into the Backrest container";
+    const bindHint =
+      "Mount /srv/app/config:/srv/app/config:ro into the Backrest container";
+
+    const needsMountOnly = create(DockerContainerSchema, {
+      id: "cid-unreadable",
+      name: "app-unreadable",
+      image: "nginx:alpine",
+      state: "running",
+      mounts: [
+        {
+          type: "volume",
+          name: "vol_a",
+          source: "/var/lib/docker/volumes/vol_a/_data",
+          destination: "/data/a",
+          rw: true,
+          accessMode: DockerMount_AccessMode.ACCESS_NEEDS_MOUNT,
+          mountHint: volumeHint,
+        },
+        {
+          type: "volume",
+          name: "vol_b",
+          source: "/var/lib/docker/volumes/vol_b/_data",
+          destination: "/data/b",
+          rw: true,
+          accessMode: DockerMount_AccessMode.ACCESS_NEEDS_MOUNT,
+          mountHint: volumeHint,
+        },
+        {
+          type: "bind",
+          source: "/srv/app/config",
+          destination: "/etc/app",
+          rw: false,
+          accessMode: DockerMount_AccessMode.ACCESS_NEEDS_MOUNT,
+          mountHint: bindHint,
+        },
+      ],
+    });
+
+    const oneDirectMount = create(DockerContainerSchema, {
+      id: "cid-direct",
+      name: "app-direct",
+      image: "nginx:alpine",
+      state: "running",
+      mounts: [
+        {
+          type: "bind",
+          source: "/srv/direct",
+          destination: "/data",
+          rw: true,
+          accessMode: DockerMount_AccessMode.ACCESS_DIRECT,
+          resolvedPath: "/userdata/direct",
+          recommended: true,
+        },
+        {
+          type: "volume",
+          name: "vol_c",
+          source: "/var/lib/docker/volumes/vol_c/_data",
+          destination: "/vol",
+          rw: true,
+          accessMode: DockerMount_AccessMode.ACCESS_NEEDS_MOUNT,
+          mountHint: volumeHint,
+        },
+      ],
+    });
+
+    vi.mocked(backrestService.listDockerContainers).mockResolvedValue(
+      create(ListDockerContainersResponseSchema, {
+        available: true,
+        serverVersion: "29.0.0",
+        containers: [needsMountOnly, oneDirectMount],
+      }),
+    );
+
+    const config = makeConfig({
+      repos: [makeRepo({ id: "r1", guid: "g1" })],
+      plans: [],
+    });
+
+    const firstRender = renderWithProviders(
+      <CreateModalHarness initialContainers={[needsMountOnly]} />,
+      { config },
+    );
+
+    const warningBanner = await screen.findByTestId(
+      "docker-no-direct-mounts-warning",
+    );
+    expect(warningBanner).toHaveTextContent(
+      m.containers_no_direct_mounts_title(),
+    );
+    expect(warningBanner).toHaveTextContent("app-unreadable");
+    const hintsContainer = within(warningBanner).getByTestId(
+      "docker-no-direct-mounts-hints",
+    );
+    expect(hintsContainer).toHaveTextContent(volumeHint);
+    expect(hintsContainer).toHaveTextContent(bindHint);
+    expect(within(hintsContainer).getAllByText(/Mount \//)).toHaveLength(2);
+
+    firstRender.unmount();
+    resetDockerContainersStore();
+
+    renderWithProviders(
+      <CreateModalHarness initialContainers={[oneDirectMount]} />,
+      { config },
+    );
+
+    expect(
+      await screen.findByTestId("docker-mount-row-app-direct-/data"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("docker-no-direct-mounts-warning"),
+    ).not.toBeInTheDocument();
+
+    const directCheckbox = within(
+      screen.getByTestId("docker-mount-row-app-direct-/data"),
+    ).getByRole("checkbox");
+    await user.click(directCheckbox);
+    expect(
+      await screen.findByTestId("docker-no-direct-mounts-warning"),
+    ).toHaveTextContent("app-direct");
+
+    await user.click(directCheckbox);
+    expect(
+      screen.queryByTestId("docker-no-direct-mounts-warning"),
+    ).not.toBeInTheDocument();
+  });
 });

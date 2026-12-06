@@ -327,4 +327,92 @@ describe("SidebarContainersSection", () => {
       m.containers_daemon_error({ error: "permission denied" }),
     );
   });
+
+  it("forces a Docker container refresh when clicking the manual refresh button (available and unavailable)", async () => {
+    const listMock = vi.mocked(backrestService.listDockerContainers);
+    listMock.mockResolvedValue(
+      create(ListDockerContainersResponseSchema, {
+        available: true,
+        serverVersion: "29.0.0",
+        containers: [],
+      }),
+    );
+
+    const repo = makeRepo({ id: "r1", guid: "g1" });
+    const hourlyPlan = makePlan({
+      id: "docker-hourly",
+      repo: "r1",
+      docker: create(DockerPlanConfigSchema, {
+        containers: [{ containerName: "postgres", autoSyncMounts: true }],
+      }),
+    });
+    const config = makeConfig({ repos: [repo], plans: [hourlyPlan] });
+
+    const firstRender = renderWithProviders(
+      <AccordionRoot multiple defaultValue={["containers"]}>
+        <SidebarContainersSection
+          containerPlans={[hourlyPlan]}
+          reposById={{ r1: repo }}
+          isActive={() => false}
+          onNav={vi.fn()}
+        />
+      </AccordionRoot>,
+      { config },
+    );
+
+    await screen.findByTestId("sidebar-add-container-plan");
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("sidebar-containers-refresh"),
+      ).not.toBeDisabled();
+    });
+    const refreshBtn = screen.getByTestId("sidebar-containers-refresh");
+    listMock.mockClear();
+
+    await firstRender.user.click(refreshBtn);
+    await waitFor(() => {
+      expect(listMock).toHaveBeenCalledWith(
+        expect.objectContaining({ forceRefresh: true }),
+      );
+    });
+
+    firstRender.unmount();
+    resetDockerContainersStore();
+    listMock.mockResolvedValue(
+      create(ListDockerContainersResponseSchema, {
+        available: false,
+        error: "socket unreachable",
+      }),
+    );
+
+    const secondRender = renderWithProviders(
+      <AccordionRoot multiple defaultValue={["containers"]}>
+        <SidebarContainersSection
+          containerPlans={[hourlyPlan]}
+          reposById={{ r1: repo }}
+          isActive={() => false}
+          onNav={vi.fn()}
+        />
+      </AccordionRoot>,
+      { config },
+    );
+
+    await screen.findByTestId("sidebar-docker-unavailable");
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("sidebar-containers-refresh"),
+      ).not.toBeDisabled();
+    });
+    const unavailableRefreshBtn = screen.getByTestId(
+      "sidebar-containers-refresh",
+    );
+    listMock.mockClear();
+
+    await secondRender.user.click(unavailableRefreshBtn);
+    await waitFor(() => {
+      expect(listMock).toHaveBeenCalledWith(
+        expect.objectContaining({ forceRefresh: true }),
+      );
+    });
+  });
 });

@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { Box, Code, Flex, HStack, Input, Stack, Text } from "@chakra-ui/react";
 import {
+  FiAlertTriangle,
   FiBox,
   FiChevronDown,
   FiChevronRight,
@@ -373,8 +374,65 @@ export const DockerMountScopeSection: React.FC<{
     commitTargets(nextTargets);
   };
 
+  const noDirectMountsWarning = useMemo(() => {
+    if (hidePicker) {
+      return { containerNames: [] as string[], mountHints: [] as string[] };
+    }
+    const containerNames: string[] = [];
+    const hintSet = new Set<string>();
+    for (const target of targets) {
+      const targetName = normalizeContainerName(target.containerName);
+      const container = containersByName[targetName];
+      if (!container) {
+        continue;
+      }
+      const selectedDirectCount = container.mounts.filter((mt) =>
+        isMountSelected(target, mt),
+      ).length;
+      if (selectedDirectCount === 0) {
+        containerNames.push(targetName);
+        for (const mt of container.mounts) {
+          if (
+            mt.accessMode === DockerMount_AccessMode.ACCESS_NEEDS_MOUNT &&
+            mt.mountHint
+          ) {
+            hintSet.add(mt.mountHint);
+          }
+        }
+      }
+    }
+    return { containerNames, mountHints: Array.from(hintSet) };
+  }, [hidePicker, targets, containersByName]);
+
   return (
     <Stack gap={4}>
+      {noDirectMountsWarning.containerNames.length > 0 && (
+        <StatusBanner
+          status="warning"
+          icon={<FiAlertTriangle />}
+          data-testid="docker-no-direct-mounts-warning"
+        >
+          <Stack gap={1.5}>
+            <Text fontWeight="semibold">
+              {m.containers_no_direct_mounts_title()}
+            </Text>
+            <Text fontSize="xs">
+              {m.containers_no_direct_mounts_body({
+                containers: noDirectMountsWarning.containerNames.join(", "),
+              })}
+            </Text>
+            {noDirectMountsWarning.mountHints.length > 0 && (
+              <Stack gap={1} data-testid="docker-no-direct-mounts-hints">
+                {noDirectMountsWarning.mountHints.map((hint) => (
+                  <Code key={hint} fontSize="xs" whiteSpace="pre-wrap">
+                    {hint}
+                  </Code>
+                ))}
+              </Stack>
+            )}
+          </Stack>
+        </StatusBanner>
+      )}
       <Field label={m.containers_selected_label()}>
         {targets.length === 0 ? (
           <Text
