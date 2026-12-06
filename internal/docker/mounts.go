@@ -94,14 +94,54 @@ func fileExists(p string) bool {
 }
 
 func readSelfContainerID() string {
-	for _, procFile := range []string{"/proc/self/cgroup", "/proc/self/mountinfo"} {
-		data, err := os.ReadFile(procFile)
-		if err != nil {
+	if data, err := os.ReadFile("/proc/self/cgroup"); err == nil {
+		if id := parseSelfContainerIDFromCgroup(string(data)); id != "" {
+			return id
+		}
+	}
+	if data, err := os.ReadFile("/proc/self/mountinfo"); err == nil {
+		if id := parseSelfContainerIDFromMountInfo(string(data)); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func parseSelfContainerIDFromCgroup(data string) string {
+	for _, line := range strings.Split(data, "\n") {
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 {
 			continue
 		}
-		for _, line := range strings.Split(string(data), "\n") {
-			if strings.Contains(line, "docker") || strings.Contains(line, "containerd") || strings.Contains(line, "libpod") {
-				if m := hexContainerIDRegexp.FindString(line); m != "" {
+		cgroupPath := parts[2]
+		if strings.Contains(cgroupPath, "docker") ||
+			strings.Contains(cgroupPath, "containerd") ||
+			strings.Contains(cgroupPath, "libpod") ||
+			strings.Contains(cgroupPath, "crio") {
+			if m := hexContainerIDRegexp.FindString(cgroupPath); m != "" {
+				return m
+			}
+		}
+	}
+	return ""
+}
+
+func parseSelfContainerIDFromMountInfo(data string) string {
+	for _, line := range strings.Split(data, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		mountRoot := fields[3]
+		mountPoint := fields[4]
+		switch mountPoint {
+		case "/etc/hostname", "/etc/hosts", "/etc/resolv.conf", "/run/.containerenv":
+			if strings.Contains(mountRoot, "docker") ||
+				strings.Contains(mountRoot, "containerd") ||
+				strings.Contains(mountRoot, "libpod") ||
+				strings.Contains(mountRoot, "containers/") ||
+				strings.Contains(mountRoot, "sandboxes/") {
+				if m := hexContainerIDRegexp.FindString(mountRoot); m != "" {
 					return m
 				}
 			}

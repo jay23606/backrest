@@ -316,3 +316,58 @@ func TestSelectEffectiveMounts(t *testing.T) {
 		t.Fatalf("unexpected manual selection (must skip ACCESS_NEEDS_MOUNT): %+v", manualGot)
 	}
 }
+
+func TestParseSelfContainerID(t *testing.T) {
+	const cid = "25f07b0b6b18f137cb60ba7a76faae38a79af6e2620b3ae1e454d9389464e955"
+
+	t.Run("mountinfo ignores host docker shm and overlay lines", func(t *testing.T) {
+		hostMountInfo := strings.Join([]string{
+			"40 1 253:2 / / rw,noatime - ext4 /dev/vda2 rw",
+			"510 40 0:74 / /var/lib/docker/containers/" + cid + "/mounts/shm rw,nosuid - tmpfs shm rw",
+			"511 40 0:75 / /var/lib/docker/overlay2/" + cid + "/merged rw,relatime - overlay overlay rw",
+			"512 40 0:76 /var/lib/docker/containers/" + cid + "/mounts/shm /run/docker/netns/abc rw - tmpfs shm rw",
+		}, "\n")
+		if got := parseSelfContainerIDFromMountInfo(hostMountInfo); got != "" {
+			t.Fatalf("expected empty container ID for host mountinfo, got %q", got)
+		}
+	})
+
+	t.Run("mountinfo detects docker cgroup v2 container from /etc/hostname", func(t *testing.T) {
+		contMountInfo := strings.Join([]string{
+			"487 229 0:61 / / rw,relatime - overlay overlay rw",
+			"496 487 253:2 /var/lib/docker/containers/" + cid + "/hostname /etc/hostname rw,noatime - ext4 /dev/vda2 rw",
+			"497 487 253:2 /var/lib/docker/containers/" + cid + "/hosts /etc/hosts rw,noatime - ext4 /dev/vda2 rw",
+		}, "\n")
+		if got := parseSelfContainerIDFromMountInfo(contMountInfo); got != cid {
+			t.Fatalf("expected %q, got %q", cid, got)
+		}
+	})
+
+	t.Run("mountinfo detects podman container from /etc/hosts", func(t *testing.T) {
+		podmanMountInfo := "497 487 253:2 /var/lib/containers/storage/overlay-containers/" + cid + "/userdata/hosts /etc/hosts rw - ext4 /dev/vda2 rw\n"
+		if got := parseSelfContainerIDFromMountInfo(podmanMountInfo); got != cid {
+			t.Fatalf("expected %q, got %q", cid, got)
+		}
+	})
+
+	t.Run("cgroup parses v1, systemd docker scope, and podman scope", func(t *testing.T) {
+		cases := []struct {
+			name string
+			data string
+			want string
+		}{
+			{"v1 docker", "11:memory:/docker/" + cid + "\n", cid},
+			{"systemd docker scope", "0::/system.slice/docker-" + cid + ".scope\n", cid},
+			{"podman scope", "0::/machine.slice/libpod-" + cid + ".scope\n", cid},
+			{"host user slice", "0::/user.slice/user-1000.slice/session-1.scope\n", ""},
+			{"container cgroup v2 root", "0::/\n", ""},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := parseSelfContainerIDFromCgroup(tc.data); got != tc.want {
+					t.Fatalf("parseSelfContainerIDFromCgroup() = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
+}
