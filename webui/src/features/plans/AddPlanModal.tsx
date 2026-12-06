@@ -60,14 +60,18 @@ import {
 } from "../../components/common/TwoPaneModal";
 import { SectionCard } from "../../components/common/SectionCard";
 import {
-  computeDirectPathsFromDocker,
-  defaultDockerPlanId,
   DockerContainerBanner,
   DockerHookPresets,
   DockerMountScopeSection,
-  targetFromContainer,
-  type DockerPlanJson,
 } from "../containers/DockerPlanControls";
+import {
+  defaultDockerPlanId,
+  normalizeContainerName,
+  recomputeTargetDirectPaths,
+  targetFromContainer,
+  unionPlanDirectPaths,
+  type DockerPlanJson,
+} from "../containers/dockerPlanUtils";
 import {
   refreshDockerContainers,
   useDockerContainers,
@@ -94,9 +98,6 @@ const planDefaults = create(PlanSchema, {
   },
 });
 
-const normalizeName = (name: string | undefined): string =>
-  (name ?? "").trim().replace(/^\/+/, "");
-
 const buildInitialPlanFormData = (
   template: Plan | null,
   dockerMode: boolean | undefined,
@@ -114,13 +115,9 @@ const buildInitialPlanFormData = (
     const dockerCfg: DockerPlanJson = {
       containers: seeded.map(targetFromContainer),
     };
-    const seededByName: Record<string, DockerContainer> = {};
-    for (const c of seeded) {
-      seededByName[normalizeName(c.name)] = c;
-    }
     base.id = defaultDockerPlanId(seeded, existingPlanIds);
     base.docker = dockerCfg;
-    base.paths = computeDirectPathsFromDocker(dockerCfg, seededByName);
+    base.paths = unionPlanDirectPaths(dockerCfg);
   }
   return base;
 };
@@ -149,6 +146,7 @@ export const AddPlanModal = ({
     ),
   );
 
+  const isRemoteEdit = Boolean(onSaveOverride);
   const isDockerPlan = Boolean(
     dockerMode ||
       (initialContainers && initialContainers.length > 0) ||
@@ -156,29 +154,41 @@ export const AddPlanModal = ({
       formData?.docker,
   );
 
-  const { containers: discoveredContainers } =
-    useDockerContainers(isDockerPlan);
+  const { containers: discoveredContainers } = useDockerContainers(
+    isDockerPlan && !isRemoteEdit,
+  );
 
   const { availableContainers, containersByName } = useMemo(() => {
+    if (isRemoteEdit) {
+      return {
+        availableContainers: [] as DockerContainer[],
+        containersByName: {} as Record<string, DockerContainer>,
+      };
+    }
     const byName: Record<string, DockerContainer> = {};
     for (const c of initialContainers ?? []) {
-      byName[normalizeName(c.name)] = c;
+      byName[normalizeContainerName(c.name)] = c;
     }
     for (const c of discoveredContainers) {
-      byName[normalizeName(c.name)] = c;
+      byName[normalizeContainerName(c.name)] = c;
     }
     const list = Object.values(byName).sort((a, b) =>
-      normalizeName(a.name).localeCompare(normalizeName(b.name)),
+      normalizeContainerName(a.name).localeCompare(
+        normalizeContainerName(b.name),
+      ),
     );
     return { availableContainers: list, containersByName: byName };
-  }, [discoveredContainers, initialContainers]);
+  }, [discoveredContainers, initialContainers, isRemoteEdit]);
 
   const otherPlansByContainer = useMemo(() => {
+    if (isRemoteEdit) {
+      return {} as Record<string, string[]>;
+    }
     const map: Record<string, string[]> = {};
     for (const p of config?.plans ?? []) {
       if (template && p.id === template.id) continue;
       for (const t of p.docker?.containers ?? []) {
-        const name = normalizeName(t.containerName);
+        const name = normalizeContainerName(t.containerName);
         if (!name) continue;
         if (!map[name]) map[name] = [];
         if (!map[name].includes(p.id)) {
@@ -190,7 +200,7 @@ export const AddPlanModal = ({
       map[name].sort();
     }
     return map;
-  }, [config?.plans, template]);
+  }, [config?.plans, template, isRemoteEdit]);
 
   const selectedRepo = config?.repos.find(
     (r) => r.id === (template?.repo || formData?.repo),
@@ -304,21 +314,30 @@ export const AddPlanModal = ({
             );
           }
         }
-        const computedDirect = computeDirectPathsFromDocker(
-          dockerCfg,
-          containersByName,
-        );
-        const hasOfflineTargets = targets.some(
-          (t) => !containersByName[normalizeName(t.containerName)],
-        );
-        submissionData = {
-          ...formData,
-          paths: hasOfflineTargets
-            ? Array.from(
-                new Set([...(formData.paths ?? []), ...computedDirect]),
-              ).sort()
-            : computedDirect,
-        };
+        if (!isRemoteEdit) {
+          const syncedTargets = targets.map((t) =>
+            recomputeTargetDirectPaths(
+              t,
+              containersByName[normalizeContainerName(t.containerName)],
+            ),
+          );
+          const syncedDocker: DockerPlanJson = {
+            ...dockerCfg,
+            containers: syncedTargets,
+          };
+          const computedPaths = unionPlanDirectPaths(syncedDocker);
+          const allOfflineLegacy =
+            syncedTargets.every(
+              (t) => !containersByName[normalizeContainerName(t.containerName)],
+            ) &&
+            computedPaths.length === 0 &&
+            (formData.paths?.length ?? 0) > 0;
+          submissionData = {
+            ...formData,
+            docker: syncedDocker,
+            paths: allOfflineLegacy ? formData.paths : computedPaths,
+          };
+        }
       }
 
       const plan = fromJson(PlanSchema, submissionData, {
@@ -558,22 +577,28 @@ export const AddPlanModal = ({
                 availableContainers={availableContainers}
                 containersByName={containersByName}
                 otherPlansByContainer={otherPlansByContainer}
+                hidePicker={isRemoteEdit}
                 onChange={(nextDocker, nextPaths) => {
                   setFormData((prev: any) => {
+                    if (isRemoteEdit) {
+                      return {
+                        ...prev,
+                        docker: nextDocker,
+                      };
+                    }
                     const nextTargets = nextDocker.containers ?? [];
-                    const hasOfflineTargets = nextTargets.some(
-                      (t) =>
-                        !containersByName[normalizeName(t.containerName)],
-                    );
-                    const mergedPaths = hasOfflineTargets
-                      ? Array.from(
-                          new Set([...(prev.paths ?? []), ...nextPaths]),
-                        ).sort()
-                      : nextPaths;
+                    const allOfflineLegacy =
+                      nextPaths.length === 0 &&
+                      nextTargets.every(
+                        (t) =>
+                          !containersByName[
+                            normalizeContainerName(t.containerName)
+                          ] && !(t.cachedDirectPaths?.length),
+                      );
                     return {
                       ...prev,
                       docker: nextDocker,
-                      paths: mergedPaths,
+                      paths: allOfflineLegacy ? (prev.paths ?? []) : nextPaths,
                     };
                   });
                 }}
@@ -697,7 +722,9 @@ export const AddPlanModal = ({
                   (getField(["docker", "containers"]) ?? []) as {
                     containerName: string;
                   }[]
-                ).map((t) => t.containerName)}
+                )
+                  .map((t) => normalizeContainerName(t.containerName))
+                  .filter(Boolean)}
                 hooks={getField(["hooks"]) || []}
                 onChange={(v) => updateField(["hooks"], v)}
               />

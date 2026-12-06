@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -45,8 +46,7 @@ func detectSelfContainerWith(inContainerEnv bool, selfID, hostname string, conta
 	}
 	if matched == nil && inContainerEnv && hostname != "" {
 		for i := range containers {
-			if ShortID(containers[i].ID) == hostname ||
-				(containers[i].Config.Hostname != "" && containers[i].Config.Hostname == hostname) {
+			if ShortID(containers[i].ID) == hostname {
 				matched = &containers[i]
 				break
 			}
@@ -131,9 +131,14 @@ func TranslateHostPath(hostPath string, inContainer bool, mappings []PathMapping
 	return "", false
 }
 
-// ProbeReadable reports whether p exists and can be opened for reading by the current user.
+// ProbeReadable reports whether p is a readable regular file or directory for the current user.
+// Non-regular files such as FIFOs, sockets, and device nodes return false immediately without blocking.
 func ProbeReadable(p string) bool {
-	if _, err := os.Stat(p); err != nil {
+	info, err := os.Stat(p)
+	if err != nil {
+		return false
+	}
+	if !info.Mode().IsRegular() && !info.IsDir() {
 		return false
 	}
 	f, err := os.Open(p)
@@ -149,18 +154,15 @@ var exactSystemPaths = map[string]bool{
 	"/etc/timezone":    true,
 	"/etc/hosts":       true,
 	"/etc/resolv.conf": true,
-	"/proc":            true,
-	"/sys":             true,
-	"/dev":             true,
 }
 
-func isSystemMountPath(dest, src string) bool {
+func isVirtualSystemFS(dest, src string) bool {
 	for _, raw := range []string{dest, src} {
 		if raw == "" {
 			continue
 		}
 		clean := path.Clean("/" + strings.TrimPrefix(raw, "/"))
-		if exactSystemPaths[clean] {
+		if clean == "/proc" || clean == "/sys" || clean == "/dev" {
 			return true
 		}
 		for _, prefix := range []string{"/proc/", "/sys/", "/dev/"} {
@@ -172,7 +174,38 @@ func isSystemMountPath(dest, src string) bool {
 	return false
 }
 
-// ClassifyMount determines recommendation status and how Backrest can read a container mount.
+func isSystemMountPath(dest, src string) bool {
+	for _, raw := range []string{dest, src} {
+		if raw == "" {
+			continue
+		}
+		clean := path.Clean("/" + strings.TrimPrefix(raw, "/"))
+		if exactSystemPaths[clean] {
+			return true
+		}
+	}
+	return false
+}
+
+func formatMountHint(m MountPoint, inContainer bool) string {
+	cleanSrc := filepath.Clean(m.Source)
+	hasSrc := strings.TrimSpace(m.Source) != "" && cleanSrc != "."
+	if inContainer {
+		if m.Type == "volume" || cleanSrc == "/var/lib/docker/volumes" || strings.HasPrefix(cleanSrc, "/var/lib/docker/volumes/") {
+			return "Mount /var/lib/docker/volumes:/var/lib/docker/volumes:ro into the Backrest container"
+		}
+		if hasSrc {
+			return fmt.Sprintf("Mount %s:%s:ro into the Backrest container", cleanSrc, cleanSrc)
+		}
+		return fmt.Sprintf("Mount the host source for %s read-only into the Backrest container", m.Destination)
+	}
+	if hasSrc {
+		return fmt.Sprintf("Path %s is not readable by the Backrest process user", cleanSrc)
+	}
+	return fmt.Sprintf("Mount %s is not readable by the Backrest process user", m.Destination)
+}
+
+// ClassifyMount determines recommendation status and whether Backrest can directly read a container mount.
 func ClassifyMount(m MountPoint, inContainer bool, mappings []PathMapping, probe func(string) bool) *v1.DockerMount {
 	if probe == nil {
 		probe = ProbeReadable
@@ -194,8 +227,15 @@ func ClassifyMount(m MountPoint, inContainer bool, mappings []PathMapping, probe
 		out.SkipReason = "tmpfs"
 		return out
 	case strings.HasSuffix(m.Source, ".sock") || strings.HasSuffix(m.Destination, ".sock"):
+		out.AccessMode = v1.DockerMount_ACCESS_UNAVAILABLE
 		out.Recommended = false
 		out.SkipReason = "socket"
+		return out
+	case isVirtualSystemFS(m.Destination, m.Source):
+		out.AccessMode = v1.DockerMount_ACCESS_UNAVAILABLE
+		out.Recommended = false
+		out.SkipReason = "system path"
+		return out
 	case isSystemMountPath(m.Destination, m.Source):
 		out.Recommended = false
 		out.SkipReason = "system path"
@@ -211,11 +251,15 @@ func ClassifyMount(m MountPoint, inContainer bool, mappings []PathMapping, probe
 	}
 
 	if m.Type == "volume" || m.Type == "bind" {
-		out.AccessMode = v1.DockerMount_ACCESS_DOCKER_ARCHIVE
+		out.AccessMode = v1.DockerMount_ACCESS_NEEDS_MOUNT
+		out.Recommended = false
+		out.SkipReason = "not readable"
+		out.MountHint = formatMountHint(m, inContainer)
 		return out
 	}
 
 	out.AccessMode = v1.DockerMount_ACCESS_UNAVAILABLE
+	out.Recommended = false
 	return out
 }
 
@@ -273,7 +317,7 @@ func SelectEffectiveMounts(cfg *v1.DockerContainerTarget, mounts []*v1.DockerMou
 
 	var selected []*v1.DockerMount
 	for _, mt := range mounts {
-		if mt.AccessMode == v1.DockerMount_ACCESS_UNAVAILABLE || mt.AccessMode == v1.DockerMount_ACCESS_UNKNOWN {
+		if mt.AccessMode != v1.DockerMount_ACCESS_DIRECT {
 			continue
 		}
 		if cfg.AutoSyncMounts {

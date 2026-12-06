@@ -1,7 +1,7 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import {
-  Hook_Condition,
   Hook_ConditionSchema,
+  Hook_Docker_ActionSchema,
   Hook_OnErrorSchema,
 } from "../../../gen/ts/v1/config_pb";
 import {
@@ -27,9 +27,17 @@ import {
   MenuRoot,
 } from "../ui/menu";
 import { Tooltip } from "../ui/tooltip";
+import { Checkbox } from "../ui/checkbox";
 import { Link } from "../ui/link";
 import { EnumSelector, EnumOption } from "./EnumSelector";
 import * as m from "../../paraglide/messages";
+
+export interface DockerHookFields {
+  action?: string;
+  containers?: string[];
+  stopTimeoutSeconds?: number;
+  onlyRestoreAffected?: boolean;
+}
 
 export interface HookFields {
   conditions: string[];
@@ -42,6 +50,7 @@ export interface HookFields {
   actionShoutrrr?: any;
   actionHealthchecks?: any;
   actionTelegram?: any;
+  actionDocker?: DockerHookFields;
 }
 
 export const hooksListTooltipText = (
@@ -106,6 +115,132 @@ const onErrorOptions: EnumOption<string>[] = Hook_OnErrorSchema.values.map(
     value: v.name,
   }),
 );
+
+const dockerActionDescriptions: Record<string, string> = {
+  ACTION_STOP: m.hooks_docker_action_stop(),
+  ACTION_START: m.hooks_docker_action_start(),
+  ACTION_PAUSE: m.hooks_docker_action_pause(),
+  ACTION_UNPAUSE: m.hooks_docker_action_unpause(),
+};
+
+const dockerActionOptions: EnumOption<string>[] =
+  Hook_Docker_ActionSchema.values
+    .filter((v) => v.name !== "ACTION_UNKNOWN")
+    .map((v) => ({
+      label: dockerActionDescriptions[v.name] ?? v.name,
+      value: v.name,
+    }));
+
+const DockerHookBuilder = ({
+  hook,
+  onChange,
+}: {
+  hook: HookFields;
+  onChange: (h: HookFields) => void;
+}) => {
+  const dockerHook = hook.actionDocker ?? {};
+  const joinedContainers = (dockerHook.containers ?? []).join(", ");
+  const [containersDraft, setContainersDraft] = useState(joinedContainers);
+
+  useEffect(() => {
+    setContainersDraft(joinedContainers);
+  }, [joinedContainers]);
+
+  const updateDocker = (patch: Partial<DockerHookFields>) => {
+    onChange({
+      ...hook,
+      actionDocker: { ...dockerHook, ...patch },
+    });
+  };
+
+  const action = dockerHook.action || "ACTION_STOP";
+
+  return (
+    <Stack gap={2} data-testid="hook-docker-fields">
+      <Text fontSize="sm" fontWeight="medium">
+        {m.hooks_docker_action_label()}
+      </Text>
+      <Box data-testid="hook-docker-action">
+        <EnumSelector
+          options={dockerActionOptions}
+          value={action}
+          onChange={(val) => {
+            const nextAction = val as string;
+            const patch: Partial<DockerHookFields> = { action: nextAction };
+            if (nextAction === "ACTION_START" || nextAction === "ACTION_UNPAUSE") {
+              patch.onlyRestoreAffected = dockerHook.onlyRestoreAffected ?? true;
+            }
+            updateDocker(patch);
+          }}
+          size="sm"
+        />
+      </Box>
+
+      <Text fontSize="sm" fontWeight="medium">
+        {m.hooks_docker_containers_label()}
+      </Text>
+      <Input
+        placeholder={m.hooks_docker_containers_placeholder()}
+        value={containersDraft}
+        onChange={(e) => {
+          const raw = e.target.value;
+          setContainersDraft(raw);
+          const parsed = raw
+            .split(/[,\n]/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          updateDocker({ containers: parsed });
+        }}
+        size="sm"
+        data-testid="hook-docker-containers"
+      />
+
+      {action === "ACTION_STOP" && (
+        <Stack gap={1}>
+          <Text fontSize="sm" fontWeight="medium">
+            {m.hooks_docker_stop_timeout_label()}
+          </Text>
+          <Input
+            type="number"
+            min={0}
+            value={dockerHook.stopTimeoutSeconds ?? 10}
+            onChange={(e) => {
+              const parsed = parseInt(e.target.value, 10);
+              updateDocker({
+                stopTimeoutSeconds: Number.isNaN(parsed)
+                  ? 10
+                  : Math.max(0, parsed),
+              });
+            }}
+            size="sm"
+            data-testid="hook-docker-timeout"
+          />
+        </Stack>
+      )}
+
+      {(action === "ACTION_START" || action === "ACTION_UNPAUSE") && (
+        <Checkbox
+          checked={!!dockerHook.onlyRestoreAffected}
+          onCheckedChange={(details) =>
+            updateDocker({ onlyRestoreAffected: details.checked === true })
+          }
+          data-testid="hook-docker-only-restore"
+        >
+          <Stack gap={0} ml={1}>
+            <Text fontSize="sm">
+              {m.hooks_docker_only_restore_affected_label()}
+            </Text>
+            <Text fontSize="xs" color="fg.muted">
+              {m.hooks_docker_only_restore_affected_hint()}
+            </Text>
+          </Stack>
+        </Checkbox>
+      )}
+
+      <ItemOnErrorSelector hook={hook} onChange={onChange} />
+    </Stack>
+  );
+};
 
 interface HooksFormListProps {
   value?: HookFields[];
@@ -567,6 +702,21 @@ const hookTypes: {
         </Stack>
       );
     },
+  },
+  {
+    name: m.hooks_docker_label(),
+    template: {
+      actionDocker: {
+        action: "ACTION_STOP",
+        containers: [],
+        stopTimeoutSeconds: 10,
+      },
+      conditions: [],
+    },
+    oneofKey: "actionDocker",
+    component: ({ hook, onChange }) => (
+      <DockerHookBuilder hook={hook} onChange={onChange} />
+    ),
   },
 ];
 

@@ -468,6 +468,61 @@ func (Hook_Webhook_Method) EnumDescriptor() ([]byte, []int) {
 	return file_v1_config_proto_rawDescGZIP(), []int{12, 1, 0}
 }
 
+type Hook_Docker_Action int32
+
+const (
+	Hook_Docker_ACTION_UNKNOWN Hook_Docker_Action = 0
+	Hook_Docker_ACTION_STOP    Hook_Docker_Action = 1
+	Hook_Docker_ACTION_START   Hook_Docker_Action = 2
+	Hook_Docker_ACTION_PAUSE   Hook_Docker_Action = 3
+	Hook_Docker_ACTION_UNPAUSE Hook_Docker_Action = 4
+)
+
+// Enum value maps for Hook_Docker_Action.
+var (
+	Hook_Docker_Action_name = map[int32]string{
+		0: "ACTION_UNKNOWN",
+		1: "ACTION_STOP",
+		2: "ACTION_START",
+		3: "ACTION_PAUSE",
+		4: "ACTION_UNPAUSE",
+	}
+	Hook_Docker_Action_value = map[string]int32{
+		"ACTION_UNKNOWN": 0,
+		"ACTION_STOP":    1,
+		"ACTION_START":   2,
+		"ACTION_PAUSE":   3,
+		"ACTION_UNPAUSE": 4,
+	}
+)
+
+func (x Hook_Docker_Action) Enum() *Hook_Docker_Action {
+	p := new(Hook_Docker_Action)
+	*p = x
+	return p
+}
+
+func (x Hook_Docker_Action) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (Hook_Docker_Action) Descriptor() protoreflect.EnumDescriptor {
+	return file_v1_config_proto_enumTypes[7].Descriptor()
+}
+
+func (Hook_Docker_Action) Type() protoreflect.EnumType {
+	return &file_v1_config_proto_enumTypes[7]
+}
+
+func (x Hook_Docker_Action) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use Hook_Docker_Action.Descriptor instead.
+func (Hook_Docker_Action) EnumDescriptor() ([]byte, []int) {
+	return file_v1_config_proto_rawDescGZIP(), []int{12, 8, 0}
+}
+
 // Config is the top level config object for restic UI.
 type Config struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -964,6 +1019,7 @@ type DockerContainerTarget struct {
 	MountDestinations         []string               `protobuf:"bytes,4,rep,name=mount_destinations,json=mountDestinations,proto3" json:"mount_destinations,omitempty"`                           // Explicit container mount destinations selected for backup (when auto_sync_mounts is false, or extra opt-in mounts when true).
 	ExcludedMountDestinations []string               `protobuf:"bytes,5,rep,name=excluded_mount_destinations,json=excludedMountDestinations,proto3" json:"excluded_mount_destinations,omitempty"` // Container mount destinations explicitly excluded when auto_sync_mounts is true.
 	AutoSyncMounts            bool                   `protobuf:"varint,6,opt,name=auto_sync_mounts,json=autoSyncMounts,proto3" json:"auto_sync_mounts,omitempty"`                                 // When true, automatically include newly added eligible persistent mounts.
+	CachedDirectPaths         []string               `protobuf:"bytes,7,rep,name=cached_direct_paths,json=cachedDirectPaths,proto3" json:"cached_direct_paths,omitempty"`                         // Cached directly readable host paths for this container target.
 	unknownFields             protoimpl.UnknownFields
 	sizeCache                 protoimpl.SizeCache
 }
@@ -1038,6 +1094,13 @@ func (x *DockerContainerTarget) GetAutoSyncMounts() bool {
 		return x.AutoSyncMounts
 	}
 	return false
+}
+
+func (x *DockerContainerTarget) GetCachedDirectPaths() []string {
+	if x != nil {
+		return x.CachedDirectPaths
+	}
+	return nil
 }
 
 type CommandPrefix struct {
@@ -1528,6 +1591,7 @@ type Hook struct {
 	//	*Hook_ActionShoutrrr
 	//	*Hook_ActionHealthchecks
 	//	*Hook_ActionTelegram
+	//	*Hook_ActionDocker
 	Action        isHook_Action `protobuf_oneof:"action"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1656,6 +1720,15 @@ func (x *Hook) GetActionTelegram() *Hook_Telegram {
 	return nil
 }
 
+func (x *Hook) GetActionDocker() *Hook_Docker {
+	if x != nil {
+		if x, ok := x.Action.(*Hook_ActionDocker); ok {
+			return x.ActionDocker
+		}
+	}
+	return nil
+}
+
 type isHook_Action interface {
 	isHook_Action()
 }
@@ -1692,6 +1765,10 @@ type Hook_ActionTelegram struct {
 	ActionTelegram *Hook_Telegram `protobuf:"bytes,107,opt,name=action_telegram,json=actionTelegram,proto3,oneof"`
 }
 
+type Hook_ActionDocker struct {
+	ActionDocker *Hook_Docker `protobuf:"bytes,108,opt,name=action_docker,json=actionDocker,proto3,oneof"`
+}
+
 func (*Hook_ActionCommand) isHook_Action() {}
 
 func (*Hook_ActionWebhook) isHook_Action() {}
@@ -1707,6 +1784,8 @@ func (*Hook_ActionShoutrrr) isHook_Action() {}
 func (*Hook_ActionHealthchecks) isHook_Action() {}
 
 func (*Hook_ActionTelegram) isHook_Action() {}
+
+func (*Hook_ActionDocker) isHook_Action() {}
 
 type Auth struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -2590,6 +2669,74 @@ func (x *Hook_Telegram) GetTemplate() string {
 	return ""
 }
 
+type Hook_Docker struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	Action              Hook_Docker_Action     `protobuf:"varint,1,opt,name=action,proto3,enum=v1.Hook_Docker_Action" json:"action,omitempty"`
+	Containers          []string               `protobuf:"bytes,2,rep,name=containers,proto3" json:"containers,omitempty"`                                                 // Optional explicit container names; when empty on a Docker plan, targets all containers in plan.docker.containers.
+	StopTimeoutSeconds  int32                  `protobuf:"varint,3,opt,name=stop_timeout_seconds,json=stopTimeoutSeconds,proto3" json:"stop_timeout_seconds,omitempty"`    // Graceful stop timeout for ACTION_STOP (default 10s).
+	OnlyRestoreAffected bool                   `protobuf:"varint,4,opt,name=only_restore_affected,json=onlyRestoreAffected,proto3" json:"only_restore_affected,omitempty"` // When true, START/UNPAUSE only restores containers stopped/paused earlier in the same backup flow.
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *Hook_Docker) Reset() {
+	*x = Hook_Docker{}
+	mi := &file_v1_config_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Hook_Docker) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Hook_Docker) ProtoMessage() {}
+
+func (x *Hook_Docker) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_config_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Hook_Docker.ProtoReflect.Descriptor instead.
+func (*Hook_Docker) Descriptor() ([]byte, []int) {
+	return file_v1_config_proto_rawDescGZIP(), []int{12, 8}
+}
+
+func (x *Hook_Docker) GetAction() Hook_Docker_Action {
+	if x != nil {
+		return x.Action
+	}
+	return Hook_Docker_ACTION_UNKNOWN
+}
+
+func (x *Hook_Docker) GetContainers() []string {
+	if x != nil {
+		return x.Containers
+	}
+	return nil
+}
+
+func (x *Hook_Docker) GetStopTimeoutSeconds() int32 {
+	if x != nil {
+		return x.StopTimeoutSeconds
+	}
+	return 0
+}
+
+func (x *Hook_Docker) GetOnlyRestoreAffected() bool {
+	if x != nil {
+		return x.OnlyRestoreAffected
+	}
+	return false
+}
+
 var File_v1_config_proto protoreflect.FileDescriptor
 
 const file_v1_config_proto_rawDesc = "" +
@@ -2668,14 +2815,15 @@ const file_v1_config_proto_rawDesc = "" +
 	"\x10DockerPlanConfig\x129\n" +
 	"\n" +
 	"containers\x18\x01 \x03(\v2\x19.v1.DockerContainerTargetR\n" +
-	"containers\"\xa9\x02\n" +
+	"containers\"\xd9\x02\n" +
 	"\x15DockerContainerTarget\x12%\n" +
 	"\x0econtainer_name\x18\x01 \x01(\tR\rcontainerName\x12'\n" +
 	"\x0fcompose_project\x18\x02 \x01(\tR\x0ecomposeProject\x12'\n" +
 	"\x0fcompose_service\x18\x03 \x01(\tR\x0ecomposeService\x12-\n" +
 	"\x12mount_destinations\x18\x04 \x03(\tR\x11mountDestinations\x12>\n" +
 	"\x1bexcluded_mount_destinations\x18\x05 \x03(\tR\x19excludedMountDestinations\x12(\n" +
-	"\x10auto_sync_mounts\x18\x06 \x01(\bR\x0eautoSyncMounts\"\x9b\x02\n" +
+	"\x10auto_sync_mounts\x18\x06 \x01(\bR\x0eautoSyncMounts\x12.\n" +
+	"\x13cached_direct_paths\x18\a \x03(\tR\x11cachedDirectPaths\"\x9b\x02\n" +
 	"\rCommandPrefix\x126\n" +
 	"\aio_nice\x18\x01 \x01(\x0e2\x1d.v1.CommandPrefix.IONiceLevelR\x06ioNice\x129\n" +
 	"\bcpu_nice\x18\x02 \x01(\x0e2\x1e.v1.CommandPrefix.CPUNiceLevelR\acpuNice\"[\n" +
@@ -2726,7 +2874,7 @@ const file_v1_config_proto_rawDesc = "" +
 	"\tCLOCK_UTC\x10\x02\x12\x17\n" +
 	"\x13CLOCK_LAST_RUN_TIME\x10\x03B\n" +
 	"\n" +
-	"\bschedule\"\xe1\x0f\n" +
+	"\bschedule\"\xc1\x12\n" +
 	"\x04Hook\x122\n" +
 	"\n" +
 	"conditions\x18\x01 \x03(\x0e2\x12.v1.Hook.ConditionR\n" +
@@ -2739,7 +2887,8 @@ const file_v1_config_proto_rawDesc = "" +
 	"\faction_slack\x18h \x01(\v2\x0e.v1.Hook.SlackH\x00R\vactionSlack\x12<\n" +
 	"\x0faction_shoutrrr\x18i \x01(\v2\x11.v1.Hook.ShoutrrrH\x00R\x0eactionShoutrrr\x12H\n" +
 	"\x13action_healthchecks\x18j \x01(\v2\x15.v1.Hook.HealthchecksH\x00R\x12actionHealthchecks\x12<\n" +
-	"\x0faction_telegram\x18k \x01(\v2\x11.v1.Hook.TelegramH\x00R\x0eactionTelegram\x1a#\n" +
+	"\x0faction_telegram\x18k \x01(\v2\x11.v1.Hook.TelegramH\x00R\x0eactionTelegram\x126\n" +
+	"\raction_docker\x18l \x01(\v2\x0f.v1.Hook.DockerH\x00R\factionDocker\x1a#\n" +
 	"\aCommand\x12\x18\n" +
 	"\acommand\x18\x01 \x01(\tR\acommand\x1a\xa1\x01\n" +
 	"\aWebhook\x12\x1f\n" +
@@ -2775,7 +2924,20 @@ const file_v1_config_proto_rawDesc = "" +
 	"\bTelegram\x12\x1b\n" +
 	"\tbot_token\x18\x01 \x01(\tR\bbotToken\x12\x17\n" +
 	"\achat_id\x18\x02 \x01(\tR\x06chatId\x12\x1a\n" +
-	"\btemplate\x18\x03 \x01(\tR\btemplate\"\xf5\x03\n" +
+	"\btemplate\x18\x03 \x01(\tR\btemplate\x1a\xa5\x02\n" +
+	"\x06Docker\x12.\n" +
+	"\x06action\x18\x01 \x01(\x0e2\x16.v1.Hook.Docker.ActionR\x06action\x12\x1e\n" +
+	"\n" +
+	"containers\x18\x02 \x03(\tR\n" +
+	"containers\x120\n" +
+	"\x14stop_timeout_seconds\x18\x03 \x01(\x05R\x12stopTimeoutSeconds\x122\n" +
+	"\x15only_restore_affected\x18\x04 \x01(\bR\x13onlyRestoreAffected\"e\n" +
+	"\x06Action\x12\x12\n" +
+	"\x0eACTION_UNKNOWN\x10\x00\x12\x0f\n" +
+	"\vACTION_STOP\x10\x01\x12\x10\n" +
+	"\fACTION_START\x10\x02\x12\x10\n" +
+	"\fACTION_PAUSE\x10\x03\x12\x12\n" +
+	"\x0eACTION_UNPAUSE\x10\x04\"\xf5\x03\n" +
 	"\tCondition\x12\x15\n" +
 	"\x11CONDITION_UNKNOWN\x10\x00\x12\x17\n" +
 	"\x13CONDITION_ANY_ERROR\x10\x01\x12\x1c\n" +
@@ -2823,8 +2985,8 @@ func file_v1_config_proto_rawDescGZIP() []byte {
 	return file_v1_config_proto_rawDescData
 }
 
-var file_v1_config_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
-var file_v1_config_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
+var file_v1_config_proto_enumTypes = make([]protoimpl.EnumInfo, 8)
+var file_v1_config_proto_msgTypes = make([]protoimpl.MessageInfo, 28)
 var file_v1_config_proto_goTypes = []any{
 	(Multihost_Permission_Type)(0),             // 0: v1.Multihost.Permission.Type
 	(CommandPrefix_IONiceLevel)(0),             // 1: v1.CommandPrefix.IONiceLevel
@@ -2833,82 +2995,86 @@ var file_v1_config_proto_goTypes = []any{
 	(Hook_Condition)(0),                        // 4: v1.Hook.Condition
 	(Hook_OnError)(0),                          // 5: v1.Hook.OnError
 	(Hook_Webhook_Method)(0),                   // 6: v1.Hook.Webhook.Method
-	(*Config)(nil),                             // 7: v1.Config
-	(*Multihost)(nil),                          // 8: v1.Multihost
-	(*Repo)(nil),                               // 9: v1.Repo
-	(*Plan)(nil),                               // 10: v1.Plan
-	(*DockerPlanConfig)(nil),                   // 11: v1.DockerPlanConfig
-	(*DockerContainerTarget)(nil),              // 12: v1.DockerContainerTarget
-	(*CommandPrefix)(nil),                      // 13: v1.CommandPrefix
-	(*RetentionPolicy)(nil),                    // 14: v1.RetentionPolicy
-	(*ForgetPolicy)(nil),                       // 15: v1.ForgetPolicy
-	(*PrunePolicy)(nil),                        // 16: v1.PrunePolicy
-	(*CheckPolicy)(nil),                        // 17: v1.CheckPolicy
-	(*Schedule)(nil),                           // 18: v1.Schedule
-	(*Hook)(nil),                               // 19: v1.Hook
-	(*Auth)(nil),                               // 20: v1.Auth
-	(*User)(nil),                               // 21: v1.User
-	(*Multihost_Peer)(nil),                     // 22: v1.Multihost.Peer
-	(*Multihost_PairingToken)(nil),             // 23: v1.Multihost.PairingToken
-	(*Multihost_Permission)(nil),               // 24: v1.Multihost.Permission
-	(*RetentionPolicy_TimeBucketedCounts)(nil), // 25: v1.RetentionPolicy.TimeBucketedCounts
-	(*Hook_Command)(nil),                       // 26: v1.Hook.Command
-	(*Hook_Webhook)(nil),                       // 27: v1.Hook.Webhook
-	(*Hook_Discord)(nil),                       // 28: v1.Hook.Discord
-	(*Hook_Gotify)(nil),                        // 29: v1.Hook.Gotify
-	(*Hook_Slack)(nil),                         // 30: v1.Hook.Slack
-	(*Hook_Shoutrrr)(nil),                      // 31: v1.Hook.Shoutrrr
-	(*Hook_Healthchecks)(nil),                  // 32: v1.Hook.Healthchecks
-	(*Hook_Telegram)(nil),                      // 33: v1.Hook.Telegram
-	(*PrivateKey)(nil),                         // 34: v1.PrivateKey
+	(Hook_Docker_Action)(0),                    // 7: v1.Hook.Docker.Action
+	(*Config)(nil),                             // 8: v1.Config
+	(*Multihost)(nil),                          // 9: v1.Multihost
+	(*Repo)(nil),                               // 10: v1.Repo
+	(*Plan)(nil),                               // 11: v1.Plan
+	(*DockerPlanConfig)(nil),                   // 12: v1.DockerPlanConfig
+	(*DockerContainerTarget)(nil),              // 13: v1.DockerContainerTarget
+	(*CommandPrefix)(nil),                      // 14: v1.CommandPrefix
+	(*RetentionPolicy)(nil),                    // 15: v1.RetentionPolicy
+	(*ForgetPolicy)(nil),                       // 16: v1.ForgetPolicy
+	(*PrunePolicy)(nil),                        // 17: v1.PrunePolicy
+	(*CheckPolicy)(nil),                        // 18: v1.CheckPolicy
+	(*Schedule)(nil),                           // 19: v1.Schedule
+	(*Hook)(nil),                               // 20: v1.Hook
+	(*Auth)(nil),                               // 21: v1.Auth
+	(*User)(nil),                               // 22: v1.User
+	(*Multihost_Peer)(nil),                     // 23: v1.Multihost.Peer
+	(*Multihost_PairingToken)(nil),             // 24: v1.Multihost.PairingToken
+	(*Multihost_Permission)(nil),               // 25: v1.Multihost.Permission
+	(*RetentionPolicy_TimeBucketedCounts)(nil), // 26: v1.RetentionPolicy.TimeBucketedCounts
+	(*Hook_Command)(nil),                       // 27: v1.Hook.Command
+	(*Hook_Webhook)(nil),                       // 28: v1.Hook.Webhook
+	(*Hook_Discord)(nil),                       // 29: v1.Hook.Discord
+	(*Hook_Gotify)(nil),                        // 30: v1.Hook.Gotify
+	(*Hook_Slack)(nil),                         // 31: v1.Hook.Slack
+	(*Hook_Shoutrrr)(nil),                      // 32: v1.Hook.Shoutrrr
+	(*Hook_Healthchecks)(nil),                  // 33: v1.Hook.Healthchecks
+	(*Hook_Telegram)(nil),                      // 34: v1.Hook.Telegram
+	(*Hook_Docker)(nil),                        // 35: v1.Hook.Docker
+	(*PrivateKey)(nil),                         // 36: v1.PrivateKey
 }
 var file_v1_config_proto_depIdxs = []int32{
-	9,  // 0: v1.Config.repos:type_name -> v1.Repo
-	10, // 1: v1.Config.plans:type_name -> v1.Plan
-	20, // 2: v1.Config.auth:type_name -> v1.Auth
-	8,  // 3: v1.Config.multihost:type_name -> v1.Multihost
-	34, // 4: v1.Multihost.identity:type_name -> v1.PrivateKey
-	22, // 5: v1.Multihost.known_hosts:type_name -> v1.Multihost.Peer
-	22, // 6: v1.Multihost.authorized_clients:type_name -> v1.Multihost.Peer
-	23, // 7: v1.Multihost.pairing_tokens:type_name -> v1.Multihost.PairingToken
-	16, // 8: v1.Repo.prune_policy:type_name -> v1.PrunePolicy
-	17, // 9: v1.Repo.check_policy:type_name -> v1.CheckPolicy
-	19, // 10: v1.Repo.hooks:type_name -> v1.Hook
-	13, // 11: v1.Repo.command_prefix:type_name -> v1.CommandPrefix
-	15, // 12: v1.Repo.forget_policy:type_name -> v1.ForgetPolicy
-	18, // 13: v1.Plan.schedule:type_name -> v1.Schedule
-	14, // 14: v1.Plan.retention:type_name -> v1.RetentionPolicy
-	19, // 15: v1.Plan.hooks:type_name -> v1.Hook
-	11, // 16: v1.Plan.docker:type_name -> v1.DockerPlanConfig
-	12, // 17: v1.DockerPlanConfig.containers:type_name -> v1.DockerContainerTarget
+	10, // 0: v1.Config.repos:type_name -> v1.Repo
+	11, // 1: v1.Config.plans:type_name -> v1.Plan
+	21, // 2: v1.Config.auth:type_name -> v1.Auth
+	9,  // 3: v1.Config.multihost:type_name -> v1.Multihost
+	36, // 4: v1.Multihost.identity:type_name -> v1.PrivateKey
+	23, // 5: v1.Multihost.known_hosts:type_name -> v1.Multihost.Peer
+	23, // 6: v1.Multihost.authorized_clients:type_name -> v1.Multihost.Peer
+	24, // 7: v1.Multihost.pairing_tokens:type_name -> v1.Multihost.PairingToken
+	17, // 8: v1.Repo.prune_policy:type_name -> v1.PrunePolicy
+	18, // 9: v1.Repo.check_policy:type_name -> v1.CheckPolicy
+	20, // 10: v1.Repo.hooks:type_name -> v1.Hook
+	14, // 11: v1.Repo.command_prefix:type_name -> v1.CommandPrefix
+	16, // 12: v1.Repo.forget_policy:type_name -> v1.ForgetPolicy
+	19, // 13: v1.Plan.schedule:type_name -> v1.Schedule
+	15, // 14: v1.Plan.retention:type_name -> v1.RetentionPolicy
+	20, // 15: v1.Plan.hooks:type_name -> v1.Hook
+	12, // 16: v1.Plan.docker:type_name -> v1.DockerPlanConfig
+	13, // 17: v1.DockerPlanConfig.containers:type_name -> v1.DockerContainerTarget
 	1,  // 18: v1.CommandPrefix.io_nice:type_name -> v1.CommandPrefix.IONiceLevel
 	2,  // 19: v1.CommandPrefix.cpu_nice:type_name -> v1.CommandPrefix.CPUNiceLevel
-	25, // 20: v1.RetentionPolicy.policy_time_bucketed:type_name -> v1.RetentionPolicy.TimeBucketedCounts
-	18, // 21: v1.ForgetPolicy.schedule:type_name -> v1.Schedule
-	14, // 22: v1.ForgetPolicy.retention:type_name -> v1.RetentionPolicy
-	18, // 23: v1.PrunePolicy.schedule:type_name -> v1.Schedule
-	18, // 24: v1.CheckPolicy.schedule:type_name -> v1.Schedule
+	26, // 20: v1.RetentionPolicy.policy_time_bucketed:type_name -> v1.RetentionPolicy.TimeBucketedCounts
+	19, // 21: v1.ForgetPolicy.schedule:type_name -> v1.Schedule
+	15, // 22: v1.ForgetPolicy.retention:type_name -> v1.RetentionPolicy
+	19, // 23: v1.PrunePolicy.schedule:type_name -> v1.Schedule
+	19, // 24: v1.CheckPolicy.schedule:type_name -> v1.Schedule
 	3,  // 25: v1.Schedule.clock:type_name -> v1.Schedule.Clock
 	4,  // 26: v1.Hook.conditions:type_name -> v1.Hook.Condition
 	5,  // 27: v1.Hook.on_error:type_name -> v1.Hook.OnError
-	26, // 28: v1.Hook.action_command:type_name -> v1.Hook.Command
-	27, // 29: v1.Hook.action_webhook:type_name -> v1.Hook.Webhook
-	28, // 30: v1.Hook.action_discord:type_name -> v1.Hook.Discord
-	29, // 31: v1.Hook.action_gotify:type_name -> v1.Hook.Gotify
-	30, // 32: v1.Hook.action_slack:type_name -> v1.Hook.Slack
-	31, // 33: v1.Hook.action_shoutrrr:type_name -> v1.Hook.Shoutrrr
-	32, // 34: v1.Hook.action_healthchecks:type_name -> v1.Hook.Healthchecks
-	33, // 35: v1.Hook.action_telegram:type_name -> v1.Hook.Telegram
-	21, // 36: v1.Auth.users:type_name -> v1.User
-	24, // 37: v1.Multihost.Peer.permissions:type_name -> v1.Multihost.Permission
-	24, // 38: v1.Multihost.PairingToken.permissions:type_name -> v1.Multihost.Permission
-	0,  // 39: v1.Multihost.Permission.type:type_name -> v1.Multihost.Permission.Type
-	6,  // 40: v1.Hook.Webhook.method:type_name -> v1.Hook.Webhook.Method
-	41, // [41:41] is the sub-list for method output_type
-	41, // [41:41] is the sub-list for method input_type
-	41, // [41:41] is the sub-list for extension type_name
-	41, // [41:41] is the sub-list for extension extendee
-	0,  // [0:41] is the sub-list for field type_name
+	27, // 28: v1.Hook.action_command:type_name -> v1.Hook.Command
+	28, // 29: v1.Hook.action_webhook:type_name -> v1.Hook.Webhook
+	29, // 30: v1.Hook.action_discord:type_name -> v1.Hook.Discord
+	30, // 31: v1.Hook.action_gotify:type_name -> v1.Hook.Gotify
+	31, // 32: v1.Hook.action_slack:type_name -> v1.Hook.Slack
+	32, // 33: v1.Hook.action_shoutrrr:type_name -> v1.Hook.Shoutrrr
+	33, // 34: v1.Hook.action_healthchecks:type_name -> v1.Hook.Healthchecks
+	34, // 35: v1.Hook.action_telegram:type_name -> v1.Hook.Telegram
+	35, // 36: v1.Hook.action_docker:type_name -> v1.Hook.Docker
+	22, // 37: v1.Auth.users:type_name -> v1.User
+	25, // 38: v1.Multihost.Peer.permissions:type_name -> v1.Multihost.Permission
+	25, // 39: v1.Multihost.PairingToken.permissions:type_name -> v1.Multihost.Permission
+	0,  // 40: v1.Multihost.Permission.type:type_name -> v1.Multihost.Permission.Type
+	6,  // 41: v1.Hook.Webhook.method:type_name -> v1.Hook.Webhook.Method
+	7,  // 42: v1.Hook.Docker.action:type_name -> v1.Hook.Docker.Action
+	43, // [43:43] is the sub-list for method output_type
+	43, // [43:43] is the sub-list for method input_type
+	43, // [43:43] is the sub-list for extension type_name
+	43, // [43:43] is the sub-list for extension extendee
+	0,  // [0:43] is the sub-list for field type_name
 }
 
 func init() { file_v1_config_proto_init() }
@@ -2941,6 +3107,7 @@ func file_v1_config_proto_init() {
 		(*Hook_ActionShoutrrr)(nil),
 		(*Hook_ActionHealthchecks)(nil),
 		(*Hook_ActionTelegram)(nil),
+		(*Hook_ActionDocker)(nil),
 	}
 	file_v1_config_proto_msgTypes[14].OneofWrappers = []any{
 		(*User_PasswordBcrypt)(nil),
@@ -2950,8 +3117,8 @@ func file_v1_config_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_v1_config_proto_rawDesc), len(file_v1_config_proto_rawDesc)),
-			NumEnums:      7,
-			NumMessages:   27,
+			NumEnums:      8,
+			NumMessages:   28,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

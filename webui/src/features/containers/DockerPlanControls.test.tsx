@@ -19,12 +19,14 @@ import {
   ConfigSchema,
   DockerPlanConfigSchema,
   Hook_Condition,
+  Hook_Docker_Action,
   Hook_OnError,
   type Config,
+  type Plan,
 } from "../../../gen/ts/v1/config_pb";
 import { resetDockerContainersStore } from "./useDockerContainers";
 
-const ModalHarness = ({
+const CreateModalHarness = ({
   initialContainers,
 }: {
   initialContainers: DockerContainer[];
@@ -43,6 +45,77 @@ const ModalHarness = ({
   return null;
 };
 
+const EditModalHarness = ({
+  template,
+  onSaveOverride,
+}: {
+  template: Plan;
+  onSaveOverride?: (plan: Plan) => Promise<void>;
+}) => {
+  const showModal = useShowModal();
+  useEffect(() => {
+    showModal(
+      <AddPlanModal
+        template={template}
+        dockerMode
+        onSaveOverride={onSaveOverride}
+      />,
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return null;
+};
+
+const makePgContainer = () =>
+  create(DockerContainerSchema, {
+    id: "cid-pg",
+    name: "pg-main",
+    image: "postgres:16",
+    state: "running",
+    composeProject: "stack",
+    composeService: "db",
+    isDatabase: true,
+    mounts: [
+      {
+        type: "bind",
+        source: "/srv/pg/data",
+        destination: "/var/lib/postgresql/data",
+        rw: true,
+        accessMode: DockerMount_AccessMode.ACCESS_DIRECT,
+        resolvedPath: "/userdata/pg/data",
+        recommended: true,
+      },
+      {
+        type: "bind",
+        source: "/srv/pg/extra",
+        destination: "/var/lib/postgresql/extra",
+        rw: true,
+        accessMode: DockerMount_AccessMode.ACCESS_DIRECT,
+        resolvedPath: "/userdata/pg/extra",
+        recommended: true,
+      },
+      {
+        type: "volume",
+        name: "pg_wal",
+        source: "/var/lib/docker/volumes/pg_wal/_data",
+        destination: "/var/lib/postgresql/wal",
+        rw: true,
+        accessMode: DockerMount_AccessMode.ACCESS_NEEDS_MOUNT,
+        recommended: false,
+        skipReason: "not readable",
+        mountHint:
+          "Mount /var/lib/docker/volumes:/var/lib/docker/volumes:ro into the Backrest container",
+      },
+      {
+        type: "tmpfs",
+        destination: "/run/postgresql",
+        accessMode: DockerMount_AccessMode.ACCESS_UNAVAILABLE,
+        recommended: false,
+        skipReason: "tmpfs",
+      },
+    ],
+  });
+
 describe("AddPlanModal multi-container Docker integration", () => {
   beforeEach(() => {
     resetDockerContainersStore();
@@ -52,44 +125,9 @@ describe("AddPlanModal multi-container Docker integration", () => {
     resetDockerContainersStore();
   });
 
-  it("badges containers already in another plan, supports multi-container/stack selection, mount toggling, hooks, and saving", async () => {
+  it("badges containers in other plans, renders mount hints for unreadable volumes, configures ActionDocker hooks, and saves", async () => {
     const user = userEvent.setup({ pointerEventsCheck: 0 });
-    const pgContainer = create(DockerContainerSchema, {
-      id: "cid-pg",
-      name: "pg-main",
-      image: "postgres:16",
-      state: "running",
-      composeProject: "stack",
-      composeService: "db",
-      isDatabase: true,
-      mounts: [
-        {
-          type: "bind",
-          source: "/srv/pg/data",
-          destination: "/var/lib/postgresql/data",
-          rw: true,
-          accessMode: DockerMount_AccessMode.ACCESS_DIRECT,
-          resolvedPath: "/userdata/pg/data",
-          recommended: true,
-        },
-        {
-          type: "volume",
-          name: "pg_wal",
-          source: "/var/lib/docker/volumes/pg_wal/_data",
-          destination: "/var/lib/postgresql/wal",
-          rw: true,
-          accessMode: DockerMount_AccessMode.ACCESS_DOCKER_ARCHIVE,
-          recommended: true,
-        },
-        {
-          type: "tmpfs",
-          destination: "/run/postgresql",
-          accessMode: DockerMount_AccessMode.ACCESS_UNAVAILABLE,
-          recommended: false,
-          skipReason: "tmpfs",
-        },
-      ],
-    });
+    const pgContainer = makePgContainer();
 
     const redisContainer = create(DockerContainerSchema, {
       id: "cid-redis",
@@ -151,6 +189,7 @@ describe("AddPlanModal multi-container Docker integration", () => {
             composeProject: "stack",
             composeService: "cache",
             autoSyncMounts: true,
+            cachedDirectPaths: ["/userdata/redis/data"],
           },
         ],
       }),
@@ -168,9 +207,10 @@ describe("AddPlanModal multi-container Docker integration", () => {
       return created;
     });
 
-    renderWithProviders(<ModalHarness initialContainers={[pgContainer]} />, {
-      config,
-    });
+    renderWithProviders(
+      <CreateModalHarness initialContainers={[pgContainer]} />,
+      { config },
+    );
 
     expect(
       await screen.findByText(m.containers_modal_title_create()),
@@ -178,8 +218,17 @@ describe("AddPlanModal multi-container Docker integration", () => {
     expect(screen.getByTestId("add-plan-name")).toHaveValue("docker-pg-main");
     expect(screen.getByTestId("docker-db-hint")).toBeInTheDocument();
 
+    // Unreadable volume shows disabled checkbox and mount hint instead of copying.
+    const walRow = screen.getByTestId(
+      "docker-mount-row-pg-main-/var/lib/postgresql/wal",
+    );
+    expect(within(walRow).getByRole("checkbox")).toBeDisabled();
+    expect(
+      screen.getByTestId("docker-mount-hint-pg-main-/var/lib/postgresql/wal"),
+    ).toHaveTextContent("/var/lib/docker/volumes:/var/lib/docker/volumes:ro");
+
     // Defaults to zero hooks (safe for read-only Docker sockets).
-    expect(screen.queryByTestId("hook-command")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("hook-docker-fields")).not.toBeInTheDocument();
 
     // Container already protected in another plan is badged in the picker, yet remains selectable.
     const redisBadge = await screen.findByTestId("docker-picker-badge-redis");
@@ -205,25 +254,21 @@ describe("AddPlanModal multi-container Docker integration", () => {
     await user.click(repoSelect);
     await user.click(await screen.findByRole("option", { name: "r1" }));
 
-    // Uncheck pg-main's archive WAL mount -> records an exclusion on pg-main's target.
-    const walRow = screen.getByTestId(
-      "docker-mount-row-pg-main-/var/lib/postgresql/wal",
+    // Uncheck pg-main's /var/lib/postgresql/extra direct mount -> records an exclusion.
+    const extraRow = screen.getByTestId(
+      "docker-mount-row-pg-main-/var/lib/postgresql/extra",
     );
-    const walCheckbox = within(walRow).getByRole("checkbox");
-    expect(walCheckbox).toBeChecked();
-    await user.click(walCheckbox);
-    expect(walCheckbox).not.toBeChecked();
+    const extraCheckbox = within(extraRow).getByRole("checkbox");
+    expect(extraCheckbox).toBeChecked();
+    await user.click(extraCheckbox);
+    expect(extraCheckbox).not.toBeChecked();
 
-    // Optionally add Stop / Start hooks via preset button covering all selected containers.
-    await user.click(screen.getByTestId("docker-add-stop-start-hooks"));
-    const hookCommands = await screen.findAllByTestId("hook-command");
-    expect(hookCommands).toHaveLength(2);
-    expect(hookCommands[0]).toHaveValue(
-      "#!/bin/sh\ndocker stop 'pg-main' 'redis' 'worker'",
-    );
-    expect(hookCommands[1]).toHaveValue(
-      "#!/bin/sh\ndocker start 'pg-main' 'redis' 'worker'",
-    );
+    // Add first-class stateful Stop / Start ActionDocker hooks; button disables to prevent duplicates.
+    const stopStartBtn = screen.getByTestId("docker-add-stop-start-hooks");
+    await user.click(stopStartBtn);
+    const dockerHookCards = await screen.findAllByTestId("hook-docker-fields");
+    expect(dockerHookCards).toHaveLength(2);
+    expect(stopStartBtn).toBeDisabled();
 
     // Save the plan.
     await user.click(screen.getByTestId("add-plan-submit"));
@@ -244,16 +289,153 @@ describe("AddPlanModal multi-container Docker integration", () => {
     );
     expect(savedPg?.autoSyncMounts).toBe(true);
     expect(savedPg?.excludedMountDestinations).toEqual([
-      "/var/lib/postgresql/wal",
+      "/var/lib/postgresql/extra",
     ]);
+    expect(savedPg?.cachedDirectPaths).toEqual(["/userdata/pg/data"]);
+
     expect(savedPlan!.hooks).toHaveLength(2);
     expect(savedPlan!.hooks[0].conditions).toEqual([
       Hook_Condition.SNAPSHOT_START,
     ]);
     expect(savedPlan!.hooks[0].onError).toBe(Hook_OnError.FATAL);
+    expect(savedPlan!.hooks[0].action.case).toBe("actionDocker");
+    if (savedPlan!.hooks[0].action.case === "actionDocker") {
+      expect(savedPlan!.hooks[0].action.value.action).toBe(
+        Hook_Docker_Action.STOP,
+      );
+      expect(savedPlan!.hooks[0].action.value.stopTimeoutSeconds).toBe(10);
+    }
+
     expect(savedPlan!.hooks[1].conditions).toEqual([
       Hook_Condition.SNAPSHOT_END,
     ]);
     expect(savedPlan!.hooks[1].onError).toBe(Hook_OnError.IGNORE);
+    expect(savedPlan!.hooks[1].action.case).toBe("actionDocker");
+    if (savedPlan!.hooks[1].action.case === "actionDocker") {
+      expect(savedPlan!.hooks[1].action.value.action).toBe(
+        Hook_Docker_Action.START,
+      );
+      expect(savedPlan!.hooks[1].action.value.onlyRestoreAffected).toBe(true);
+    }
+  });
+
+  it("drops unchecked direct paths from online containers while preserving offline sibling cachedDirectPaths", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    const pgContainer = makePgContainer();
+
+    vi.mocked(backrestService.listDockerContainers).mockResolvedValue(
+      create(ListDockerContainersResponseSchema, {
+        available: true,
+        serverVersion: "29.0.0",
+        containers: [pgContainer],
+      }),
+    );
+
+    const mixedPlan = makePlan({
+      id: "docker-mixed",
+      repo: "r1",
+      paths: ["/srv/offline", "/userdata/pg/data", "/userdata/pg/extra"],
+      docker: create(DockerPlanConfigSchema, {
+        containers: [
+          {
+            containerName: "pg-main",
+            autoSyncMounts: true,
+            cachedDirectPaths: ["/userdata/pg/data", "/userdata/pg/extra"],
+          },
+          {
+            containerName: "offline-app",
+            autoSyncMounts: true,
+            cachedDirectPaths: ["/srv/offline"],
+          },
+        ],
+      }),
+    });
+
+    const config = makeConfig({
+      repos: [makeRepo({ id: "r1", guid: "g1" })],
+      plans: [mixedPlan],
+    });
+
+    let savedConfig: Config | null = null;
+    vi.mocked(backrestService.setConfig).mockImplementation(async (cfg) => {
+      const created = create(ConfigSchema, cfg);
+      savedConfig = created;
+      return created;
+    });
+
+    renderWithProviders(<EditModalHarness template={mixedPlan} />, { config });
+
+    // Uncheck /var/lib/postgresql/extra on online pg-main while offline-app is missing.
+    const extraRow = await screen.findByTestId(
+      "docker-mount-row-pg-main-/var/lib/postgresql/extra",
+    );
+    await user.click(within(extraRow).getByRole("checkbox"));
+
+    await user.click(screen.getByTestId("add-plan-submit"));
+
+    await waitFor(() => {
+      expect(savedConfig).not.toBeNull();
+    });
+    const updated = savedConfig!.plans.find((p) => p.id === "docker-mixed")!;
+    expect(updated.paths).toEqual(["/srv/offline", "/userdata/pg/data"]);
+    const updatedOffline = updated.docker?.containers.find(
+      (c) => c.containerName === "offline-app",
+    );
+    expect(updatedOffline?.cachedDirectPaths).toEqual(["/srv/offline"]);
+  });
+
+  it("does not query local Docker or overwrite paths during remote multihost plan edits", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    const listMock = vi.mocked(backrestService.listDockerContainers);
+    listMock.mockClear();
+
+    const remotePlan = makePlan({
+      id: "remote-pg",
+      repo: "remote-repo",
+      paths: ["/remote/pg/data"],
+      docker: create(DockerPlanConfigSchema, {
+        containers: [
+          {
+            containerName: "pg-main",
+            autoSyncMounts: true,
+            cachedDirectPaths: ["/remote/pg/data"],
+          },
+        ],
+      }),
+    });
+
+    const config = makeConfig({
+      repos: [makeRepo({ id: "remote-repo", guid: "g-remote" })],
+      plans: [],
+    });
+
+    let capturedRemotePlan: Plan | undefined;
+    const onSaveOverride = vi.fn(async (plan: Plan) => {
+      capturedRemotePlan = plan;
+    });
+
+    renderWithProviders(
+      <EditModalHarness
+        template={remotePlan}
+        onSaveOverride={onSaveOverride}
+      />,
+      { config },
+    );
+
+    expect(
+      await screen.findByTestId("docker-selected-container-pg-main"),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("docker-picker-filter")).not.toBeInTheDocument();
+    expect(listMock).not.toHaveBeenCalled();
+
+    await user.click(screen.getByTestId("add-plan-submit"));
+
+    await waitFor(() => {
+      expect(onSaveOverride).toHaveBeenCalledTimes(1);
+    });
+    expect(onSaveOverride).toHaveBeenCalledWith(
+      expect.objectContaining({ paths: ["/remote/pg/data"] }),
+    );
+    expect(capturedRemotePlan).toBeDefined();
   });
 });

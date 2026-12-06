@@ -12,7 +12,6 @@ import {
 import {
   DockerMount_AccessMode,
   type DockerContainer,
-  type DockerMount,
 } from "../../../gen/ts/v1/service_pb";
 import type { HookFields } from "../../components/common/HooksFormList";
 import { StatusBanner } from "../../components/common/StatusBanner";
@@ -23,210 +22,31 @@ import { Checkbox } from "../../components/ui/checkbox";
 import { Field } from "../../components/ui/field";
 import { Tooltip } from "../../components/ui/tooltip";
 import * as m from "../../paraglide/messages";
+import {
+  buildDockerLifecycleHookPair,
+  hasDockerHookAction,
+  isMountSelected,
+  normalizeContainerName,
+  setAutoSyncInTarget,
+  targetFromContainer,
+  toggleMountInTarget,
+  unionPlanDirectPaths,
+  type DockerContainerTargetJson,
+  type DockerPlanJson,
+} from "./dockerPlanUtils";
 
-export interface DockerContainerTargetJson {
-  containerName: string;
-  composeProject?: string;
-  composeService?: string;
-  mountDestinations?: string[];
-  excludedMountDestinations?: string[];
-  autoSyncMounts?: boolean;
-}
-
-export interface DockerPlanJson {
-  containers?: DockerContainerTargetJson[];
-}
-
-export const sanitizePlanId = (raw: string): string => {
-  let sanitized = raw.replace(/[^a-zA-Z0-9_\-\.]+/g, "_");
-  sanitized = sanitized.replace(/^_+|_+$/g, "");
-  return sanitized || "docker_containers";
-};
-
-export const defaultDockerPlanId = (
-  initialContainers: DockerContainer[],
-  existingPlanIds: string[] = [],
-): string => {
-  let baseRaw = "docker-containers";
-  if (initialContainers.length === 1) {
-    baseRaw = `docker-${initialContainers[0].name}`;
-  } else if (initialContainers.length > 1) {
-    const projects = new Set(
-      initialContainers.map((c) => c.composeProject).filter(Boolean),
-    );
-    if (projects.size === 1) {
-      baseRaw = `docker-${Array.from(projects)[0]}`;
-    }
-  }
-  const base = sanitizePlanId(baseRaw);
-  const taken = new Set(existingPlanIds);
-  if (!taken.has(base)) {
-    return base;
-  }
-  let suffix = 2;
-  while (taken.has(`${base}-${suffix}`)) {
-    suffix++;
-  }
-  return `${base}-${suffix}`;
-};
-
-export const normalizeContainerName = (name: string | undefined): string =>
-  (name ?? "").trim().replace(/^\/+/, "");
-
-export const targetFromContainer = (
-  container: DockerContainer,
-): DockerContainerTargetJson => ({
-  containerName: normalizeContainerName(container.name),
-  composeProject: container.composeProject || undefined,
-  composeService: container.composeService || undefined,
-  autoSyncMounts: true,
-  mountDestinations: [],
-  excludedMountDestinations: [],
-});
-
-export const shellEscapeSingleQuote = (val: string): string =>
-  "'" + val.replace(/'/g, "'\\''") + "'";
-
-export const isMountSelected = (
-  target: DockerContainerTargetJson | undefined,
-  mount: DockerMount,
-): boolean => {
-  if (
-    mount.accessMode === DockerMount_AccessMode.ACCESS_UNAVAILABLE ||
-    mount.accessMode === DockerMount_AccessMode.ACCESS_UNKNOWN
-  ) {
-    return false;
-  }
-
-  const included = new Set(target?.mountDestinations ?? []);
-  if (target?.autoSyncMounts) {
-    const excluded = new Set(target.excludedMountDestinations ?? []);
-    if (excluded.has(mount.destination)) {
-      return false;
-    }
-    return mount.recommended || included.has(mount.destination);
-  }
-  return included.has(mount.destination);
-};
-
-export const computeDirectPathsFromDocker = (
-  dockerCfg: DockerPlanJson | undefined,
-  containersByName: Record<string, DockerContainer | undefined>,
-): string[] => {
-  const seen = new Set<string>();
-  const paths: string[] = [];
-  for (const target of dockerCfg?.containers ?? []) {
-    const container =
-      containersByName[normalizeContainerName(target.containerName)];
-    if (!container) continue;
-    for (const mount of container.mounts) {
-      if (
-        isMountSelected(target, mount) &&
-        mount.accessMode === DockerMount_AccessMode.ACCESS_DIRECT &&
-        mount.resolvedPath &&
-        !seen.has(mount.resolvedPath)
-      ) {
-        seen.add(mount.resolvedPath);
-        paths.push(mount.resolvedPath);
-      }
-    }
-  }
-  return paths.sort();
-};
-
-export const toggleMountInTarget = (
-  target: DockerContainerTargetJson,
-  mount: DockerMount,
-  checked: boolean,
-): DockerContainerTargetJson => {
-  const mountDestinations = new Set(target.mountDestinations ?? []);
-  const excludedMountDestinations = new Set(
-    target.excludedMountDestinations ?? [],
-  );
-
-  if (target.autoSyncMounts) {
-    if (checked) {
-      excludedMountDestinations.delete(mount.destination);
-      if (!mount.recommended) {
-        mountDestinations.add(mount.destination);
-      }
-    } else {
-      mountDestinations.delete(mount.destination);
-      if (mount.recommended) {
-        excludedMountDestinations.add(mount.destination);
-      }
-    }
-  } else if (checked) {
-    mountDestinations.add(mount.destination);
-  } else {
-    mountDestinations.delete(mount.destination);
-  }
-
-  return {
-    ...target,
-    mountDestinations: Array.from(mountDestinations).sort(),
-    excludedMountDestinations: Array.from(excludedMountDestinations).sort(),
-  };
-};
-
-export const setAutoSyncInTarget = (
-  target: DockerContainerTargetJson,
-  container: DockerContainer | null | undefined,
-  enabled: boolean,
-): DockerContainerTargetJson => {
-  if (!container) {
-    return { ...target, autoSyncMounts: enabled };
-  }
-
-  const currentlySelected = new Set(
-    container.mounts
-      .filter((mt) => isMountSelected(target, mt))
-      .map((mt) => mt.destination),
-  );
-
-  if (enabled) {
-    const mountDestinations: string[] = [];
-    const excludedMountDestinations: string[] = [];
-    for (const mt of container.mounts) {
-      if (
-        mt.accessMode === DockerMount_AccessMode.ACCESS_UNAVAILABLE ||
-        mt.accessMode === DockerMount_AccessMode.ACCESS_UNKNOWN
-      ) {
-        continue;
-      }
-      const isSelected = currentlySelected.has(mt.destination);
-      if (mt.recommended && !isSelected) {
-        excludedMountDestinations.push(mt.destination);
-      } else if (!mt.recommended && isSelected) {
-        mountDestinations.push(mt.destination);
-      }
-    }
-    return {
-      ...target,
-      autoSyncMounts: true,
-      mountDestinations: mountDestinations.sort(),
-      excludedMountDestinations: excludedMountDestinations.sort(),
-    };
-  }
-
-  return {
-    ...target,
-    autoSyncMounts: false,
-    mountDestinations: Array.from(currentlySelected).sort(),
-    excludedMountDestinations: [],
-  };
-};
+export * from "./dockerPlanUtils";
 
 const accessModePill = (mode: DockerMount_AccessMode) => {
   switch (mode) {
     case DockerMount_AccessMode.ACCESS_DIRECT:
       return <StatusPill tone="ok">{m.containers_access_direct()}</StatusPill>;
-    case DockerMount_AccessMode.ACCESS_DOCKER_ARCHIVE:
+    case DockerMount_AccessMode.ACCESS_NEEDS_MOUNT:
       return (
-        <Tooltip content={m.containers_access_archive_tooltip()}>
+        <Tooltip content={m.containers_access_needs_mount_tooltip()}>
           <span>
-            <StatusPill tone="info">
-              {m.containers_access_archive()}
+            <StatusPill tone="warn">
+              {m.containers_access_needs_mount()}
             </StatusPill>
           </span>
         </Tooltip>
@@ -274,6 +94,10 @@ export const DockerContainerBanner: React.FC<{
     (t) =>
       containersByName[normalizeContainerName(t.containerName)]?.isDatabase,
   );
+  const allTargetsLackPerTargetInfo = targets.every(
+    (t) =>
+      !(t.cachedDirectPaths?.length) && !(t.mountDestinations?.length),
+  );
 
   return (
     <Stack gap={3}>
@@ -313,16 +137,24 @@ export const DockerContainerBanner: React.FC<{
               const effectiveMounts = container
                 ? container.mounts.filter((mt) => isMountSelected(target, mt))
                 : [];
+              const offlineEntries =
+                target.cachedDirectPaths?.length
+                  ? target.cachedDirectPaths
+                  : target.mountDestinations?.length
+                    ? target.mountDestinations
+                    : allTargetsLackPerTargetInfo
+                      ? (paths ?? [])
+                      : [];
 
               return (
                 <Box
-                  key={target.containerName}
+                  key={targetName}
                   p={2}
                   borderWidth="1px"
                   borderColor="border.subtle"
                   borderRadius="sm"
                   bg="bg"
-                  data-testid={`docker-banner-container-${target.containerName}`}
+                  data-testid={`docker-banner-container-${targetName}`}
                 >
                   <Flex
                     align="center"
@@ -332,7 +164,7 @@ export const DockerContainerBanner: React.FC<{
                   >
                     <HStack gap={2} minW={0} flexWrap="wrap">
                       <Text fontWeight="medium" fontSize="xs">
-                        {target.containerName}
+                        {targetName}
                       </Text>
                       <StatusPill tone={containerStateTone(container?.state)}>
                         {stateLabel}
@@ -387,10 +219,7 @@ export const DockerContainerBanner: React.FC<{
                         </Stack>
                       ) : (
                         <Flex gap={1.5} wrap="wrap">
-                          {(target.mountDestinations?.length
-                            ? target.mountDestinations
-                            : (paths ?? [])
-                          ).map((entry) => (
+                          {offlineEntries.map((entry) => (
                             <Code key={entry} fontSize="xs">
                               {entry}
                             </Code>
@@ -428,12 +257,14 @@ export const DockerMountScopeSection: React.FC<{
   availableContainers: DockerContainer[];
   containersByName: Record<string, DockerContainer | undefined>;
   otherPlansByContainer?: Record<string, string[]>;
+  hidePicker?: boolean;
   onChange: (nextDocker: DockerPlanJson, nextPaths: string[]) => void;
 }> = ({
   dockerCfg,
   availableContainers,
   containersByName,
   otherPlansByContainer = {},
+  hidePicker = false,
   onChange,
 }) => {
   const targets = dockerCfg.containers ?? [];
@@ -457,7 +288,7 @@ export const DockerMountScopeSection: React.FC<{
 
   const commitTargets = (nextTargets: DockerContainerTargetJson[]) => {
     const nextDocker: DockerPlanJson = { containers: nextTargets };
-    onChange(nextDocker, computeDirectPathsFromDocker(nextDocker, containersByName));
+    onChange(nextDocker, unionPlanDirectPaths(nextDocker));
   };
 
   const handleToggleContainerInPlan = (
@@ -473,14 +304,18 @@ export const DockerMountScopeSection: React.FC<{
       return;
     }
     commitTargets(
-      targets.filter((t) => normalizeContainerName(t.containerName) !== normalized),
+      targets.filter(
+        (t) => normalizeContainerName(t.containerName) !== normalized,
+      ),
     );
   };
 
   const handleRemoveTarget = (name: string) => {
     const normalized = normalizeContainerName(name);
     commitTargets(
-      targets.filter((t) => normalizeContainerName(t.containerName) !== normalized),
+      targets.filter(
+        (t) => normalizeContainerName(t.containerName) !== normalized,
+      ),
     );
   };
 
@@ -542,7 +377,11 @@ export const DockerMountScopeSection: React.FC<{
     <Stack gap={4}>
       <Field label={m.containers_selected_label()}>
         {targets.length === 0 ? (
-          <Text fontSize="sm" color="fg.muted" data-testid="docker-selected-empty">
+          <Text
+            fontSize="sm"
+            color="fg.muted"
+            data-testid="docker-selected-empty"
+          >
             {m.containers_selected_empty()}
           </Text>
         ) : (
@@ -559,7 +398,9 @@ export const DockerMountScopeSection: React.FC<{
                 ? formatMountCount(selectedMounts.length)
                 : target.mountDestinations?.length
                   ? formatMountCount(target.mountDestinations.length)
-                  : m.containers_state_missing();
+                  : target.cachedDirectPaths?.length
+                    ? formatMountCount(target.cachedDirectPaths.length)
+                    : null;
               const otherPlans = otherPlansByContainer[targetName] ?? [];
               const project =
                 container?.composeProject || target.composeProject;
@@ -612,7 +453,9 @@ export const DockerMountScopeSection: React.FC<{
                           {service ? `/${service}` : ""}
                         </StatusPill>
                       )}
-                      <StatusPill tone="neutral">{mountBadgeText}</StatusPill>
+                      {mountBadgeText && (
+                        <StatusPill tone="neutral">{mountBadgeText}</StatusPill>
+                      )}
                       {target.autoSyncMounts && (
                         <StatusPill tone="info">
                           {m.containers_banner_auto_sync()}
@@ -667,11 +510,9 @@ export const DockerMountScopeSection: React.FC<{
                         ) : (
                           <Stack gap={1.5} width="full">
                             {container.mounts.map((mount) => {
-                              const unavailable =
-                                mount.accessMode ===
-                                  DockerMount_AccessMode.ACCESS_UNAVAILABLE ||
-                                mount.accessMode ===
-                                  DockerMount_AccessMode.ACCESS_UNKNOWN;
+                              const disabled =
+                                mount.accessMode !==
+                                DockerMount_AccessMode.ACCESS_DIRECT;
                               const checked = isMountSelected(target, mount);
                               const detail =
                                 mount.resolvedPath ||
@@ -689,18 +530,19 @@ export const DockerMountScopeSection: React.FC<{
                                   align="flex-start"
                                   justify="space-between"
                                   gap={3}
-                                  opacity={unavailable ? 0.6 : 1}
+                                  opacity={disabled ? 0.7 : 1}
                                   data-testid={`docker-mount-row-${targetName}-${mount.destination}`}
                                 >
                                   <Checkbox
                                     checked={checked}
-                                    disabled={unavailable}
+                                    disabled={disabled}
                                     onCheckedChange={(details) =>
                                       handleUpdateTarget(targetName, (prev) =>
                                         toggleMountInTarget(
                                           prev,
                                           mount,
                                           details.checked === true,
+                                          container,
                                         ),
                                       )
                                     }
@@ -725,6 +567,17 @@ export const DockerMountScopeSection: React.FC<{
                                           {detail}
                                         </Text>
                                       )}
+                                      {mount.accessMode ===
+                                        DockerMount_AccessMode.ACCESS_NEEDS_MOUNT &&
+                                        mount.mountHint && (
+                                          <Text
+                                            fontSize="xs"
+                                            color="fg.warning"
+                                            data-testid={`docker-mount-hint-${targetName}-${mount.destination}`}
+                                          >
+                                            {mount.mountHint}
+                                          </Text>
+                                        )}
                                     </Stack>
                                   </Checkbox>
                                 </Flex>
@@ -738,7 +591,10 @@ export const DockerMountScopeSection: React.FC<{
                             <Text>{m.containers_mounts_offline_hint()}</Text>
                           </StatusBanner>
                           <Flex gap={1.5} wrap="wrap">
-                            {(target.mountDestinations ?? []).map((dest) => (
+                            {(target.mountDestinations?.length
+                              ? target.mountDestinations
+                              : (target.cachedDirectPaths ?? [])
+                            ).map((dest) => (
                               <Code key={dest} fontSize="xs">
                                 {dest}
                               </Code>
@@ -755,106 +611,111 @@ export const DockerMountScopeSection: React.FC<{
         )}
       </Field>
 
-      <Field label={m.containers_add_picker_label()}>
-        <Stack gap={2} width="full">
-          <Input
-            size="sm"
-            value={filterText}
-            onChange={(e) => setFilterText(e.target.value)}
-            placeholder={m.containers_filter_placeholder()}
-            data-testid="docker-picker-filter"
-          />
+      {!hidePicker && (
+        <Field label={m.containers_add_picker_label()}>
+          <Stack gap={2} width="full">
+            <Input
+              size="sm"
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+              placeholder={m.containers_filter_placeholder()}
+              data-testid="docker-picker-filter"
+            />
 
-          {unselectedStacks.length > 0 && (
-            <HStack gap={1.5} flexWrap="wrap">
-              {unselectedStacks.map(([project, stackContainers]) => (
-                <Button
-                  key={project}
-                  size="xs"
-                  variant="outline"
-                  onClick={() => handleAddStack(stackContainers)}
-                  data-testid={`docker-add-stack-${project}`}
-                >
-                  <FiPlus />
-                  {m.containers_add_stack({
-                    project,
-                    count: stackContainers.length,
-                  })}
-                </Button>
-              ))}
-            </HStack>
-          )}
-
-          {filteredContainers.length === 0 ? (
-            <Text fontSize="xs" color="fg.muted">
-              {m.containers_none_discovered()}
-            </Text>
-          ) : (
-            <Stack
-              gap={1.5}
-              maxH="220px"
-              overflowY="auto"
-              borderWidth="1px"
-              borderColor="border.subtle"
-              borderRadius="md"
-              p={2}
-            >
-              {filteredContainers.map((c) => {
-                const normalized = normalizeContainerName(c.name);
-                const isSelected = selectedNames.has(normalized);
-                const otherPlans = otherPlansByContainer[normalized] ?? [];
-                return (
-                  <Flex
-                    key={normalized}
-                    align="center"
-                    justify="space-between"
-                    gap={2}
-                    px={2}
-                    py={1}
-                    borderRadius="sm"
-                    _hover={{ bg: "bg.subtle" }}
-                    data-testid={`docker-picker-row-${normalized}`}
+            {unselectedStacks.length > 0 && (
+              <HStack gap={1.5} flexWrap="wrap">
+                {unselectedStacks.map(([project, stackContainers]) => (
+                  <Button
+                    key={project}
+                    size="xs"
+                    variant="outline"
+                    onClick={() => handleAddStack(stackContainers)}
+                    data-testid={`docker-add-stack-${project}`}
                   >
-                    <Checkbox
-                      checked={isSelected}
-                      onCheckedChange={(details) =>
-                        handleToggleContainerInPlan(c, details.checked === true)
-                      }
+                    <FiPlus />
+                    {m.containers_add_stack({
+                      project,
+                      count: stackContainers.length,
+                    })}
+                  </Button>
+                ))}
+              </HStack>
+            )}
+
+            {filteredContainers.length === 0 ? (
+              <Text fontSize="xs" color="fg.muted">
+                {m.containers_none_discovered()}
+              </Text>
+            ) : (
+              <Stack
+                gap={1.5}
+                maxH="220px"
+                overflowY="auto"
+                borderWidth="1px"
+                borderColor="border.subtle"
+                borderRadius="md"
+                p={2}
+              >
+                {filteredContainers.map((c) => {
+                  const normalized = normalizeContainerName(c.name);
+                  const isSelected = selectedNames.has(normalized);
+                  const otherPlans = otherPlansByContainer[normalized] ?? [];
+                  return (
+                    <Flex
+                      key={normalized}
+                      align="center"
+                      justify="space-between"
+                      gap={2}
+                      px={2}
+                      py={1}
+                      borderRadius="sm"
+                      _hover={{ bg: "bg.subtle" }}
+                      data-testid={`docker-picker-row-${normalized}`}
                     >
-                      <HStack gap={2} ml={1} flexWrap="wrap">
-                        <Text fontSize="sm" fontWeight="medium">
-                          {c.name}
-                        </Text>
-                        <StatusPill tone={containerStateTone(c.state)}>
-                          {c.state || m.containers_state_missing()}
-                        </StatusPill>
-                        {c.composeProject && (
-                          <StatusPill tone="mono">
-                            {c.composeProject}
-                            {c.composeService ? `/${c.composeService}` : ""}
+                      <Checkbox
+                        checked={isSelected}
+                        onCheckedChange={(details) =>
+                          handleToggleContainerInPlan(
+                            c,
+                            details.checked === true,
+                          )
+                        }
+                      >
+                        <HStack gap={2} ml={1} flexWrap="wrap">
+                          <Text fontSize="sm" fontWeight="medium">
+                            {c.name}
+                          </Text>
+                          <StatusPill tone={containerStateTone(c.state)}>
+                            {c.state || m.containers_state_missing()}
                           </StatusPill>
-                        )}
-                        {otherPlans.length > 0 && (
-                          <Box
-                            as="span"
-                            data-testid={`docker-picker-badge-${normalized}`}
-                          >
-                            <StatusPill tone="info">
-                              {m.containers_in_plan_badge({
-                                plans: otherPlans.join(", "),
-                              })}
+                          {c.composeProject && (
+                            <StatusPill tone="mono">
+                              {c.composeProject}
+                              {c.composeService ? `/${c.composeService}` : ""}
                             </StatusPill>
-                          </Box>
-                        )}
-                      </HStack>
-                    </Checkbox>
-                  </Flex>
-                );
-              })}
-            </Stack>
-          )}
-        </Stack>
-      </Field>
+                          )}
+                          {otherPlans.length > 0 && (
+                            <Box
+                              as="span"
+                              data-testid={`docker-picker-badge-${normalized}`}
+                            >
+                              <StatusPill tone="info">
+                                {m.containers_in_plan_badge({
+                                  plans: otherPlans.join(", "),
+                                })}
+                              </StatusPill>
+                            </Box>
+                          )}
+                        </HStack>
+                      </Checkbox>
+                    </Flex>
+                  );
+                })}
+              </Stack>
+            )}
+          </Stack>
+        </Field>
+      )}
     </Stack>
   );
 };
@@ -864,24 +725,18 @@ export const DockerHookPresets: React.FC<{
   hooks: HookFields[];
   onChange: (hooks: HookFields[]) => void;
 }> = ({ containerNames, hooks, onChange }) => {
-  const escapedNames = containerNames.map(shellEscapeSingleQuote).join(" ");
+  const hasStopStart =
+    hasDockerHookAction(hooks, "ACTION_STOP") &&
+    hasDockerHookAction(hooks, "ACTION_START");
+  const hasPauseUnpause =
+    hasDockerHookAction(hooks, "ACTION_PAUSE") &&
+    hasDockerHookAction(hooks, "ACTION_UNPAUSE");
 
-  const appendPair = (startSubcmd: string, endSubcmd: string) => {
-    if (!escapedNames) return;
-    const startHook: HookFields = {
-      conditions: ["CONDITION_SNAPSHOT_START"],
-      onError: "ON_ERROR_FATAL",
-      actionCommand: {
-        command: `#!/bin/sh\ndocker ${startSubcmd} ${escapedNames}`,
-      },
-    };
-    const endHook: HookFields = {
-      conditions: ["CONDITION_SNAPSHOT_END"],
-      onError: "ON_ERROR_IGNORE",
-      actionCommand: {
-        command: `#!/bin/sh\ndocker ${endSubcmd} ${escapedNames}`,
-      },
-    };
+  const appendPair = (mode: "stop-start" | "pause-unpause") => {
+    if (containerNames.length === 0) return;
+    if (mode === "stop-start" && hasStopStart) return;
+    if (mode === "pause-unpause" && hasPauseUnpause) return;
+    const [startHook, endHook] = buildDockerLifecycleHookPair(mode);
     onChange([...(hooks || []), startHook, endHook]);
   };
 
@@ -894,8 +749,8 @@ export const DockerHookPresets: React.FC<{
         <Button
           size="xs"
           variant="outline"
-          disabled={containerNames.length === 0}
-          onClick={() => appendPair("stop", "start")}
+          disabled={containerNames.length === 0 || hasStopStart}
+          onClick={() => appendPair("stop-start")}
           data-testid="docker-add-stop-start-hooks"
         >
           <FiTerminal />
@@ -904,8 +759,8 @@ export const DockerHookPresets: React.FC<{
         <Button
           size="xs"
           variant="outline"
-          disabled={containerNames.length === 0}
-          onClick={() => appendPair("pause", "unpause")}
+          disabled={containerNames.length === 0 || hasPauseUnpause}
+          onClick={() => appendPair("pause-unpause")}
           data-testid="docker-add-pause-unpause-hooks"
         >
           <FiTerminal />

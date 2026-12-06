@@ -10,14 +10,11 @@ import {
   FiCalendar,
   FiDatabase,
   FiPlus,
-  FiCheckCircle,
   FiAlertTriangle,
   FiSettings,
-  FiLoader,
   FiRadio,
   FiActivity, // Added as a placeholder/guess for ActivityBar if needed, or stick to component
   FiServer,
-  FiEdit2,
   FiMenu,
   FiHome,
   FiChevronRight,
@@ -35,7 +32,6 @@ import {
   chakra,
 } from "@chakra-ui/react";
 import { Tooltip } from "../components/ui/tooltip";
-import { keyframes } from "@emotion/react";
 
 import {
   AccordionRoot,
@@ -59,8 +55,10 @@ import { useShowModal } from "../components/common/ModalManager";
 import { StatusBanner } from "../components/common/StatusBanner";
 import { uiBuildVersion } from "../state/buildcfg";
 import { ActivityBar } from "../components/layout/ActivityBar";
-import { OperationStatus } from "../../gen/ts/v1/operations_pb";
-import { useResourceStatus } from "../api/resourceStatus";
+import {
+  IconForResource,
+  SidebarNavRow,
+} from "../components/layout/SidebarNavRow";
 import LogoSvg from "../../assets/logo.svg";
 import { keyBy } from "../lib/util";
 import { Code } from "@connectrpc/connect";
@@ -69,7 +67,6 @@ import { backrestService, syncStateService, setAuthToken } from "../api/client";
 import { useConfig } from "./provider";
 import { shouldShowSettings } from "../state/configutil";
 import { OpSelector, OpSelectorSchema } from "../../gen/ts/v1/service_pb";
-import { colorForStatus } from "../api/flowDisplayAggregator";
 import {
   Route,
   Routes,
@@ -91,11 +88,6 @@ import { Link } from "../components/ui/link";
 import { EmptyState } from "../components/ui/empty-state";
 import { ColorModeButton } from "../components/ui/color-mode";
 import { SidebarContainersSection } from "../features/containers/SidebarContainersSection";
-
-const spin = keyframes`
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-`;
 
 const SummaryDashboard = React.lazy(() =>
   import("../features/dashboard/SummaryDashboard").then((m) => ({
@@ -267,120 +259,6 @@ const PlanViewContainer = () => {
         <EmptyState title={m.app_plan_not_found({ planId: planId || "" })} />
       )}
     </MainContentAreaTemplate>
-  );
-};
-
-export const SidebarNavRow = ({
-  pl = 9,
-  icon,
-  typeLabel,
-  label,
-  subtitle,
-  tooltipContent,
-  active,
-  onClick,
-  onEdit,
-  editLabel,
-  testId,
-}: {
-  pl?: number;
-  icon: React.ReactNode;
-  typeLabel?: string;
-  label: string;
-  subtitle?: string;
-  tooltipContent?: React.ReactNode;
-  active: boolean;
-  onClick: () => void;
-  onEdit?: (e: React.MouseEvent) => void;
-  editLabel?: string;
-  testId?: string;
-}) => {
-  const labelContent = (
-    <Box flex="1" minW={0} overflow="hidden" userSelect="none">
-      <Text
-        fontSize={typeLabel ? "sm" : undefined}
-        overflow="hidden"
-        textOverflow="ellipsis"
-        whiteSpace="nowrap"
-        title={label}
-      >
-        {label}
-      </Text>
-      {subtitle && (
-        <Text
-          fontSize="xs"
-          color="fg.muted"
-          overflow="hidden"
-          textOverflow="ellipsis"
-          whiteSpace="nowrap"
-          title={subtitle}
-        >
-          {subtitle}
-        </Text>
-      )}
-    </Box>
-  );
-
-  return (
-    <Flex
-      align="center"
-      w="full"
-      minW={0}
-      pl={pl}
-      pr={2}
-      bg={active ? "bg.emphasized" : undefined}
-      _hover={{ bg: "bg.muted" }}
-      className="group"
-      data-testid={testId}
-    >
-      <chakra.button
-        type="button"
-        display="flex"
-        alignItems="center"
-        flex="1"
-        minW={0}
-        py={1}
-        bg="transparent"
-        border={0}
-        textAlign="left"
-        cursor="pointer"
-        onClick={onClick}
-        aria-current={active ? "page" : undefined}
-      >
-        <Box flexShrink={0} mr={2}>
-          {icon}
-        </Box>
-        {typeLabel && (
-          <Text color="fg.muted" fontSize="xs" flexShrink={0} mr={1}>
-            {typeLabel}
-          </Text>
-        )}
-        {tooltipContent ? (
-          <Tooltip content={tooltipContent}>{labelContent}</Tooltip>
-        ) : (
-          labelContent
-        )}
-      </chakra.button>
-      {onEdit && (
-        <Box
-          flexShrink={0}
-          opacity={{ base: 0.75, lg: 0 }}
-          _groupHover={{ opacity: 1 }}
-          _focusWithin={{ opacity: 1 }}
-          transition="opacity 0.2s"
-        >
-          <IconButton
-            size="xs"
-            variant="ghost"
-            aria-label={editLabel}
-            title={editLabel}
-            onClick={onEdit}
-          >
-            <FiEdit2 />
-          </IconButton>
-        </Box>
-      )}
-    </Flex>
   );
 };
 
@@ -1250,30 +1128,4 @@ export const AuthenticationBoundary = ({
   }
 
   return <>{children}</>;
-};
-
-export const IconForResource = React.memo(
-  ({ selector }: { selector: OpSelector }) => {
-  const status = useResourceStatus(selector);
-  return iconForStatus(status);
-});
-
-const iconForStatus = (status: OperationStatus) => {
-  const color = colorForStatus(status);
-  switch (status) {
-    case OperationStatus.STATUS_ERROR:
-      return <FiAlertTriangle style={{ color }} />;
-    case OperationStatus.STATUS_WARNING:
-      return <FiAlertTriangle style={{ color }} />; // Using AlertTriangle for warning too
-    case OperationStatus.STATUS_INPROGRESS:
-      return (
-        <Box animation={`${spin} 2s linear infinite`} lineHeight={0}>
-          <FiLoader style={{ color }} />
-        </Box>
-      );
-    case OperationStatus.STATUS_UNKNOWN:
-      return <FiLoader style={{ color }} />;
-    default:
-      return <FiCheckCircle style={{ color }} />;
-  }
 };

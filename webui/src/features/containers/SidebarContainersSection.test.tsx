@@ -266,6 +266,10 @@ describe("SidebarContainersSection", () => {
       "redis",
       "caddy",
     ]);
+    const updatedCaddy = updatedHourly?.docker?.containers.find(
+      (c) => c.containerName === "caddy",
+    );
+    expect(updatedCaddy?.cachedDirectPaths).toEqual(["/srv/caddy"]);
     expect(updatedHourly?.paths).toEqual(["/srv/caddy", "/srv/postgres"]);
     expect(successSpy).toHaveBeenCalledWith(
       m.containers_added_to_plan_success({
@@ -286,5 +290,41 @@ describe("SidebarContainersSection", () => {
     expect(
       within(dialog).getByTestId("docker-selected-container-caddy"),
     ).toBeInTheDocument();
+  });
+
+  it("displays daemon error message when Docker is unavailable with existing container plans", async () => {
+    vi.mocked(backrestService.listDockerContainers).mockResolvedValue(
+      create(ListDockerContainersResponseSchema, {
+        available: false,
+        error: "permission denied",
+      }),
+    );
+
+    const repo = makeRepo({ id: "r1", guid: "g1" });
+    const hourlyPlan = makePlan({
+      id: "docker-hourly",
+      repo: "r1",
+      docker: create(DockerPlanConfigSchema, {
+        containers: [{ containerName: "postgres", autoSyncMounts: true }],
+      }),
+    });
+
+    renderWithProviders(
+      <AccordionRoot multiple defaultValue={["containers"]}>
+        <SidebarContainersSection
+          containerPlans={[hourlyPlan]}
+          reposById={{ r1: repo }}
+          isActive={() => false}
+          onNav={vi.fn()}
+        />
+      </AccordionRoot>,
+      { config: makeConfig({ repos: [repo], plans: [hourlyPlan] }) },
+    );
+
+    expect(
+      await screen.findByTestId("sidebar-docker-unavailable"),
+    ).toHaveTextContent(
+      m.containers_daemon_error({ error: "permission denied" }),
+    );
   });
 });

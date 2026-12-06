@@ -26,6 +26,7 @@ const initialState: DockerContainersState = {
 
 let storeState: DockerContainersState = { ...initialState };
 let inFlight: Promise<void> | null = null;
+let requestSeq = 0;
 const listeners = new Set<() => void>();
 let focusListenerAttached = false;
 
@@ -41,6 +42,7 @@ const handleWindowFocus = () => {
 };
 
 export const resetDockerContainersStore = () => {
+  requestSeq++;
   storeState = { ...initialState };
   inFlight = null;
   notifyListeners();
@@ -53,6 +55,7 @@ export const refreshDockerContainers = async (
     return inFlight;
   }
 
+  const seq = ++requestSeq;
   storeState = { ...storeState, loading: true };
   notifyListeners();
 
@@ -62,6 +65,9 @@ export const refreshDockerContainers = async (
       const resp = await backrestService.listDockerContainers(
         create(ListDockerContainersRequestSchema, { forceRefresh }),
       );
+      if (seq !== requestSeq) {
+        return;
+      }
       storeState = {
         available: resp.available,
         error: resp.error,
@@ -70,10 +76,14 @@ export const refreshDockerContainers = async (
         loading: false,
         initialized: true,
       };
-    } catch {
+    } catch (err: unknown) {
+      if (seq !== requestSeq) {
+        return;
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
       storeState = {
         available: false,
-        error: "",
+        error: errMsg,
         serverVersion: "",
         containers: [],
         loading: false,
@@ -83,7 +93,9 @@ export const refreshDockerContainers = async (
       if (inFlight === request) {
         inFlight = null;
       }
-      notifyListeners();
+      if (seq === requestSeq) {
+        notifyListeners();
+      }
     }
   })();
 
@@ -127,8 +139,5 @@ export const useDockerContainers = (enabled = true) => {
     };
   }, [enabled]);
 
-  return {
-    ...state,
-    refresh: refreshDockerContainers,
-  };
+  return state;
 };

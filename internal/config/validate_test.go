@@ -432,6 +432,164 @@ func TestValidateDockerPlan(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "docker plan rejects dotdot plan ID",
+			plan: &v1.Plan{
+				Id:   "..",
+				Repo: "repo1",
+				Docker: &v1.DockerPlanConfig{
+					Containers: []*v1.DockerContainerTarget{
+						{ContainerName: "postgres", AutoSyncMounts: true},
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "docker plan rejects dotdot container name",
+			plan: &v1.Plan{
+				Id:   "docker-dotdot",
+				Repo: "repo1",
+				Docker: &v1.DockerPlanConfig{
+					Containers: []*v1.DockerContainerTarget{
+						{ContainerName: "..", AutoSyncMounts: true},
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "docker plan rejects slash in container name",
+			plan: &v1.Plan{
+				Id:   "docker-slash",
+				Repo: "repo1",
+				Docker: &v1.DockerPlanConfig{
+					Containers: []*v1.DockerContainerTarget{
+						{ContainerName: "stack/postgres", AutoSyncMounts: true},
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "docker plan rejects empty mount destination",
+			plan: &v1.Plan{
+				Id:   "docker-empty-dest",
+				Repo: "repo1",
+				Docker: &v1.DockerPlanConfig{
+					Containers: []*v1.DockerContainerTarget{
+						{
+							ContainerName:     "postgres",
+							AutoSyncMounts:    false,
+							MountDestinations: []string{"/data", "   "},
+						},
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid action_docker hook normalizes explicit containers",
+			plan: &v1.Plan{
+				Id:   "docker-hook-ok",
+				Repo: "repo1",
+				Docker: &v1.DockerPlanConfig{
+					Containers: []*v1.DockerContainerTarget{
+						{ContainerName: "postgres", AutoSyncMounts: true},
+					},
+				},
+				Hooks: []*v1.Hook{
+					{
+						Conditions: []v1.Hook_Condition{v1.Hook_CONDITION_SNAPSHOT_START},
+						Action: &v1.Hook_ActionDocker{
+							ActionDocker: &v1.Hook_Docker{
+								Action:             v1.Hook_Docker_ACTION_STOP,
+								Containers:         []string{"/postgres", "postgres"},
+								StopTimeoutSeconds: 15,
+							},
+						},
+					},
+				},
+			},
+			check: func(t *testing.T, plan *v1.Plan) {
+				t.Helper()
+				got := plan.Hooks[0].GetActionDocker().GetContainers()
+				if !sliceEqual(got, []string{"postgres"}) {
+					t.Fatalf("expected deduplicated normalized hook containers [postgres], got %v", got)
+				}
+			},
+		},
+		{
+			name: "action_docker hook with ACTION_UNKNOWN rejected",
+			plan: &v1.Plan{
+				Id:   "docker-hook-bad-action",
+				Repo: "repo1",
+				Docker: &v1.DockerPlanConfig{
+					Containers: []*v1.DockerContainerTarget{
+						{ContainerName: "postgres", AutoSyncMounts: true},
+					},
+				},
+				Hooks: []*v1.Hook{
+					{
+						Conditions: []v1.Hook_Condition{v1.Hook_CONDITION_SNAPSHOT_START},
+						Action: &v1.Hook_ActionDocker{
+							ActionDocker: &v1.Hook_Docker{
+								Action: v1.Hook_Docker_ACTION_UNKNOWN,
+							},
+						},
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "action_docker hook with negative timeout rejected",
+			plan: &v1.Plan{
+				Id:   "docker-hook-bad-timeout",
+				Repo: "repo1",
+				Docker: &v1.DockerPlanConfig{
+					Containers: []*v1.DockerContainerTarget{
+						{ContainerName: "postgres", AutoSyncMounts: true},
+					},
+				},
+				Hooks: []*v1.Hook{
+					{
+						Conditions: []v1.Hook_Condition{v1.Hook_CONDITION_SNAPSHOT_START},
+						Action: &v1.Hook_ActionDocker{
+							ActionDocker: &v1.Hook_Docker{
+								Action:             v1.Hook_Docker_ACTION_STOP,
+								StopTimeoutSeconds: -1,
+							},
+						},
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "action_docker hook with traversal container rejected",
+			plan: &v1.Plan{
+				Id:   "docker-hook-bad-container",
+				Repo: "repo1",
+				Docker: &v1.DockerPlanConfig{
+					Containers: []*v1.DockerContainerTarget{
+						{ContainerName: "postgres", AutoSyncMounts: true},
+					},
+				},
+				Hooks: []*v1.Hook{
+					{
+						Conditions: []v1.Hook_Condition{v1.Hook_CONDITION_SNAPSHOT_START},
+						Action: &v1.Hook_ActionDocker{
+							ActionDocker: &v1.Hook_Docker{
+								Action:     v1.Hook_Docker_ACTION_STOP,
+								Containers: []string{".."},
+							},
+						},
+					},
+				},
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range tests {

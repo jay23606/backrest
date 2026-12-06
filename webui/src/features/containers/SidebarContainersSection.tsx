@@ -13,10 +13,13 @@ import {
   type DockerContainer,
 } from "../../../gen/ts/v1/service_pb";
 import { backrestService } from "../../api/client";
-import { IconForResource, SidebarNavRow } from "../../app/App";
 import { useConfig } from "../../app/provider";
 import { alerts, formatErrorAlert } from "../../components/common/Alerts";
 import { useShowModal } from "../../components/common/ModalManager";
+import {
+  IconForResource,
+  SidebarNavRow,
+} from "../../components/layout/SidebarNavRow";
 import {
   AccordionItem,
   AccordionItemContent,
@@ -32,16 +35,13 @@ import {
 } from "../../components/ui/menu";
 import * as m from "../../paraglide/messages";
 import {
-  computeDirectPathsFromDocker,
+  normalizeContainerName,
   targetFromContainer,
-} from "./DockerPlanControls";
+} from "./dockerPlanUtils";
 import {
   refreshDockerContainers,
   useDockerContainers,
 } from "./useDockerContainers";
-
-const normalizeContainerName = (name: string | undefined): string =>
-  (name ?? "").trim().replace(/^\/+/, "");
 
 const formatContainerCount = (count: number) =>
   count === 1
@@ -56,7 +56,7 @@ export const SidebarContainersSection: React.FC<{
   onClose?: () => void;
 }> = ({ containerPlans, reposById, isActive, onNav, onClose }) => {
   const [config, setConfig] = useConfig();
-  const { available, containers } = useDockerContainers();
+  const { available, error, containers } = useDockerContainers();
   const showModal = useShowModal();
   const [showUnprotected, setShowUnprotected] = useState(false);
   const [filterText, setFilterText] = useState("");
@@ -124,20 +124,21 @@ export const SidebarContainersSection: React.FC<{
         ),
       );
       if (!existingNames.has(normalized)) {
+        const targetJson = targetFromContainer(container);
         planCopy.docker.containers.push(
           create(DockerContainerTargetSchema, {
             containerName: normalized,
             composeProject: container.composeProject,
             composeService: container.composeService,
             autoSyncMounts: true,
+            cachedDirectPaths: targetJson.cachedDirectPaths ?? [],
           }),
         );
-        const addedPaths = computeDirectPathsFromDocker(
-          { containers: [targetFromContainer(container)] },
-          containersByName,
-        );
         planCopy.paths = Array.from(
-          new Set([...planCopy.paths, ...addedPaths]),
+          new Set([
+            ...planCopy.paths,
+            ...(targetJson.cachedDirectPaths ?? []),
+          ]),
         ).sort();
       }
 
@@ -225,8 +226,17 @@ export const SidebarContainersSection: React.FC<{
         })}
 
         {!available && containerPlans.length > 0 && (
-          <Text fontSize="xs" color="fg.muted" pl={9} pr={3} py={1}>
-            {m.containers_daemon_unreachable()}
+          <Text
+            fontSize="xs"
+            color="fg.muted"
+            pl={9}
+            pr={3}
+            py={1}
+            data-testid="sidebar-docker-unavailable"
+          >
+            {error
+              ? m.containers_daemon_error({ error })
+              : m.containers_daemon_unreachable()}
           </Text>
         )}
 

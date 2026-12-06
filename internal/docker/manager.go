@@ -4,12 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
+	"io"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	v1 "github.com/garethgeorge/backrest/gen/go/v1"
@@ -20,84 +19,183 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const defaultPollInterval = 30 * time.Second
+const (
+	defaultEventDebounce     = 30 * time.Second
+	defaultEventBackoffMin   = 5 * time.Second
+	defaultEventBackoffMax   = 60 * time.Second
+	defaultUnsupportedEvents = 10 * time.Minute
+)
 
 // ConfigRefresher notifies the orchestrator when background Docker sync updates config.
 type ConfigRefresher interface {
 	RefreshConfig() error
 }
 
-// Manager polls the Docker Engine API, synchronizes configured Docker backup plans on diffs,
-// serves container discovery to the UI, and prepares mounts (including archive staging) for backups.
+// Manager discovers Docker containers, synchronizes configured Docker backup plans on diffs,
+// and resolves directly readable backup paths before restic runs.
 type Manager struct {
-	client        *Client
-	configMgr     *config.ConfigManager
-	refresher     ConfigRefresher
-	dataDir       string
-	pollInterval  time.Duration
-	probeReadable func(string) bool
-	selfDetect    func([]ContainerInspect) (bool, []PathMapping)
+	client             *Client
+	configMgr          *config.ConfigManager
+	refresher          ConfigRefresher
+	eventDebounce      time.Duration
+	eventBackoffMin    time.Duration
+	eventBackoffMax    time.Duration
+	unsupportedBackoff time.Duration
+	probeReadable      func(string) bool
+	selfDetect         func([]ContainerInspect) (bool, []PathMapping)
 
-	syncMu        sync.Mutex
-	lastSelfModno atomic.Int32
-	prevAvailable *bool
+	syncMu          sync.Mutex
+	prevAvailable   *bool
+	selfSyncMu      sync.Mutex
+	lastSyncedPlans []*v1.Plan
 
-	cacheMu       sync.RWMutex
-	hasSynced     bool
-	available     bool
-	lastError     string
-	serverVersion string
-	lastSyncedMs  int64
-	containers    []*v1.DockerContainer
+	cacheMu         sync.RWMutex
+	hasSynced       bool
+	available       bool
+	lastError       string
+	serverVersion   string
+	lastSyncedMs    int64
+	containers      []*v1.DockerContainer
+	selfInContainer bool
+	selfMappings    []PathMapping
 }
 
 var _ tasks.BackupPreparer = &Manager{}
 
-// NewManager creates a Docker manager using the given client, config manager, optional refresher, and dataDir.
-func NewManager(client *Client, configMgr *config.ConfigManager, refresher ConfigRefresher, dataDir string) *Manager {
+// NewManager creates a Docker manager using the given client, config manager, and optional refresher.
+func NewManager(client *Client, configMgr *config.ConfigManager, refresher ConfigRefresher) *Manager {
 	return &Manager{
-		client:        client,
-		configMgr:     configMgr,
-		refresher:     refresher,
-		dataDir:       dataDir,
-		pollInterval:  defaultPollInterval,
-		probeReadable: ProbeReadable,
-		selfDetect:    DetectSelfContainer,
+		client:             client,
+		configMgr:          configMgr,
+		refresher:          refresher,
+		eventDebounce:      defaultEventDebounce,
+		eventBackoffMin:    defaultEventBackoffMin,
+		eventBackoffMax:    defaultEventBackoffMax,
+		unsupportedBackoff: defaultUnsupportedEvents,
+		probeReadable:      ProbeReadable,
+		selfDetect:         DetectSelfContainer,
 	}
 }
 
-// Run performs an initial discovery/sync pass and then polls Docker periodically and on external config changes.
+func (m *Manager) effectiveEventDebounce() time.Duration {
+	if m.eventDebounce > 0 {
+		return m.eventDebounce
+	}
+	return defaultEventDebounce
+}
+
+func (m *Manager) effectiveBackoffMin() time.Duration {
+	if m.eventBackoffMin > 0 {
+		return m.eventBackoffMin
+	}
+	return defaultEventBackoffMin
+}
+
+func (m *Manager) effectiveBackoffMax() time.Duration {
+	if m.eventBackoffMax > 0 {
+		return m.eventBackoffMax
+	}
+	return defaultEventBackoffMax
+}
+
+func (m *Manager) effectiveUnsupportedBackoff() time.Duration {
+	if m.unsupportedBackoff > 0 {
+		return m.unsupportedBackoff
+	}
+	return defaultUnsupportedEvents
+}
+
+// Run performs an initial discovery/sync pass at startup and then schedules a debounced poll
+// (30s after the first container event) as well as immediate syncs on external config changes.
 func (m *Manager) Run(ctx context.Context) {
 	_ = m.PollAndSync(ctx)
 
 	var configWatchCh chan struct{}
 	if m.configMgr != nil {
-		configWatchCh = m.configMgr.OnChange.Subscribe()
+		configWatchCh = m.configMgr.OnChange.SubscribeWithCapacity(1)
 		defer m.configMgr.OnChange.Unsubscribe(configWatchCh)
 	}
 
-	interval := m.pollInterval
-	if interval <= 0 {
-		interval = defaultPollInterval
+	eventCh := make(chan struct{}, 1)
+	notifyEvent := func() {
+		select {
+		case eventCh <- struct{}{}:
+		default:
+		}
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+
+	var wg sync.WaitGroup
+	if m.client != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m.watchEventsLoop(ctx, notifyEvent)
+		}()
+	}
+
+	var debounceTimer *time.Timer
+	var debounceCh <-chan time.Time
+	stopDebounce := func() {
+		if debounceTimer != nil {
+			debounceTimer.Stop()
+			debounceTimer = nil
+			debounceCh = nil
+		}
+	}
+	defer func() {
+		stopDebounce()
+		wg.Wait()
+	}()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-eventCh:
+			if debounceTimer == nil {
+				debounceTimer = time.NewTimer(m.effectiveEventDebounce())
+				debounceCh = debounceTimer.C
+			}
+		case <-debounceCh:
+			debounceTimer = nil
+			debounceCh = nil
 			_ = m.PollAndSync(ctx)
 		case <-configWatchCh:
-			// Drain coalesced notifications, then skip if this event came from our own sync write.
 			drainSignalChannel(configWatchCh)
-			if m.configMgr != nil {
-				if cfg, err := m.configMgr.Get(); err == nil && cfg.Modno != 0 && cfg.Modno == m.lastSelfModno.Load() {
-					continue
-				}
+			if m.shouldSkipConfigEvent() {
+				continue
 			}
+			stopDebounce()
 			_ = m.PollAndSync(ctx)
+		}
+	}
+}
+
+func (m *Manager) watchEventsLoop(ctx context.Context, notifyEvent func()) {
+	backoff := m.effectiveBackoffMin()
+	for ctx.Err() == nil {
+		err := m.client.WatchContainerEvents(ctx, notifyEvent)
+		if ctx.Err() != nil {
+			return
+		}
+		sleepDur := backoff
+		if errors.Is(err, ErrEventsUnsupported) {
+			sleepDur = m.effectiveUnsupportedBackoff()
+		} else if errors.Is(err, io.EOF) {
+			// Stream closed cleanly (e.g. daemon restart); coalesce one sync and reset backoff.
+			notifyEvent()
+			backoff = m.effectiveBackoffMin()
+			sleepDur = backoff
+		} else {
+			backoff = min(backoff*2, m.effectiveBackoffMax())
+		}
+
+		timer := time.NewTimer(sleepDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
 		}
 	}
 }
@@ -110,6 +208,46 @@ func drainSignalChannel(ch chan struct{}) {
 			return
 		}
 	}
+}
+
+func extractDockerPlansDigest(cfg *v1.Config) []*v1.Plan {
+	if cfg == nil {
+		return nil
+	}
+	var out []*v1.Plan
+	for _, p := range cfg.Plans {
+		d := p.GetDocker()
+		if d == nil {
+			continue
+		}
+		out = append(out, &v1.Plan{
+			Id:     p.Id,
+			Paths:  slices.Clone(p.Paths),
+			Docker: proto.Clone(d).(*v1.DockerPlanConfig),
+		})
+	}
+	return out
+}
+
+func dockerPlanDigestsEqual(a, b []*v1.Plan) bool {
+	return slices.EqualFunc(a, b, func(x, y *v1.Plan) bool {
+		return proto.Equal(x, y)
+	})
+}
+
+func (m *Manager) shouldSkipConfigEvent() bool {
+	if m.configMgr == nil {
+		return false
+	}
+	cfg, err := m.configMgr.Get()
+	if err != nil {
+		return false
+	}
+	cur := extractDockerPlansDigest(cfg)
+	m.selfSyncMu.Lock()
+	equal := dockerPlanDigestsEqual(cur, m.lastSyncedPlans)
+	m.selfSyncMu.Unlock()
+	return equal
 }
 
 // PollAndSync queries Docker, updates the discovery cache, and synchronizes configured Docker plans if changed.
@@ -128,17 +266,13 @@ func (m *Manager) PollAndSync(ctx context.Context) error {
 		return nil
 	}
 
-	containers, err := m.discoverContainers(ctx)
+	containers, inContainer, mappings, err := m.discoverContainers(ctx)
 	if err != nil {
 		m.setUnavailable(err.Error())
 		return err
 	}
 
 	m.logAvailabilityTransition(true, version.Version, "")
-
-	if err := m.syncConfiguredPlans(containers); err != nil {
-		zap.L().Warn("failed to synchronize docker backup plans", zap.Error(err))
-	}
 
 	m.cacheMu.Lock()
 	m.hasSynced = true
@@ -147,7 +281,13 @@ func (m *Manager) PollAndSync(ctx context.Context) error {
 	m.serverVersion = version.Version
 	m.lastSyncedMs = time.Now().UnixMilli()
 	m.containers = containers
+	m.selfInContainer = inContainer
+	m.selfMappings = mappings
 	m.cacheMu.Unlock()
+
+	if err := m.syncConfiguredPlans(containers); err != nil {
+		zap.L().Warn("failed to synchronize docker backup plans", zap.Error(err))
+	}
 
 	return nil
 }
@@ -177,10 +317,10 @@ func (m *Manager) logAvailabilityTransition(available bool, version string, errM
 	}
 }
 
-func (m *Manager) discoverContainers(ctx context.Context) ([]*v1.DockerContainer, error) {
+func (m *Manager) discoverContainers(ctx context.Context) ([]*v1.DockerContainer, bool, []PathMapping, error) {
 	summaries, err := m.client.ListContainers(ctx, true)
 	if err != nil {
-		return nil, err
+		return nil, false, nil, err
 	}
 
 	inspects := make([]ContainerInspect, 0, len(summaries))
@@ -192,7 +332,8 @@ func (m *Manager) discoverContainers(ctx context.Context) ([]*v1.DockerContainer
 			if errors.Is(err, ErrContainerNotFound) {
 				continue
 			}
-			return nil, err
+			zap.L().Warn("skipping container during docker discovery", zap.String("container", s.ID), zap.Error(err))
+			continue
 		}
 		inspects = append(inspects, *insp)
 	}
@@ -259,7 +400,34 @@ func (m *Manager) discoverContainers(ctx context.Context) ([]*v1.DockerContainer
 		return out[i].Name < out[j].Name
 	})
 
-	return out, nil
+	return out, inContainer, mappings, nil
+}
+
+func allTargetsEmptyCache(targets []*v1.DockerContainerTarget) bool {
+	for _, target := range targets {
+		if target != nil && len(target.CachedDirectPaths) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func unionCachedDirectPaths(targets []*v1.DockerContainerTarget) []string {
+	seen := make(map[string]bool)
+	var paths []string
+	for _, target := range targets {
+		if target == nil {
+			continue
+		}
+		for _, p := range target.CachedDirectPaths {
+			if p != "" && !seen[p] {
+				seen[p] = true
+				paths = append(paths, p)
+			}
+		}
+	}
+	slices.Sort(paths)
+	return paths
 }
 
 func (m *Manager) syncConfiguredPlans(containers []*v1.DockerContainer) error {
@@ -272,13 +440,6 @@ func (m *Manager) syncConfiguredPlans(containers []*v1.DockerContainer) error {
 		byName[NormalizeContainerName(c.Name)] = c
 	}
 
-	m.cacheMu.RLock()
-	prevByName := make(map[string]*v1.DockerContainer, len(m.containers))
-	for _, c := range m.containers {
-		prevByName[NormalizeContainerName(c.Name)] = c
-	}
-	m.cacheMu.RUnlock()
-
 	changed := false
 	err := m.configMgr.Transform(func(cfg *v1.Config) (*v1.Config, error) {
 		before := proto.Clone(cfg).(*v1.Config)
@@ -290,11 +451,6 @@ func (m *Manager) syncConfiguredPlans(containers []*v1.DockerContainer) error {
 			}
 
 			foundCount := 0
-			missingCount := 0
-			var newFoundDirect []*v1.DockerMount
-			var prevFoundDirect []*v1.DockerMount
-			var prevMissingDirect []*v1.DockerMount
-
 			for _, target := range d.Containers {
 				if target == nil {
 					continue
@@ -302,68 +458,33 @@ func (m *Manager) syncConfiguredPlans(containers []*v1.DockerContainer) error {
 				name := NormalizeContainerName(target.ContainerName)
 				c, ok := byName[name]
 				if !ok {
-					missingCount++
-					if prev, hadPrev := prevByName[name]; hadPrev {
-						prevMissingDirect = append(prevMissingDirect, SelectEffectiveMounts(target, prev.Mounts)...)
-					}
+					// Leave missing container targets' CachedDirectPaths intact.
 					continue
 				}
 				foundCount++
 				effective := SelectEffectiveMounts(target, c.Mounts)
-				newFoundDirect = append(newFoundDirect, effective...)
-				if prev, hadPrev := prevByName[name]; hadPrev {
-					prevFoundDirect = append(prevFoundDirect, SelectEffectiveMounts(target, prev.Mounts)...)
-				}
+				target.CachedDirectPaths = collectDirectPaths(effective)
 				target.ComposeProject = c.ComposeProject
 				target.ComposeService = c.ComposeService
 			}
 
-			if foundCount == 0 {
-				// Leave missing container plans intact so offline/recreating containers never lose paths.
+			if foundCount == 0 && allTargetsEmptyCache(d.Containers) {
+				// Preserve legacy/existing paths if no containers are currently reachable and caches aren't populated yet.
 				continue
 			}
-
-			if missingCount == 0 {
-				plan.Paths = collectDirectPaths(newFoundDirect)
-				continue
-			}
-
-			// Partial match: preserve existing paths for missing containers while applying updates
-			// for the containers that are present.
-			prevMissingSet := make(map[string]bool)
-			for _, p := range collectDirectPaths(prevMissingDirect) {
-				prevMissingSet[p] = true
-			}
-			prevFoundOnlySet := make(map[string]bool)
-			for _, p := range collectDirectPaths(prevFoundDirect) {
-				if !prevMissingSet[p] {
-					prevFoundOnlySet[p] = true
-				}
-			}
-
-			merged := make(map[string]bool)
-			for _, p := range plan.Paths {
-				if !prevFoundOnlySet[p] {
-					merged[p] = true
-				}
-			}
-			for _, p := range collectDirectPaths(newFoundDirect) {
-				merged[p] = true
-			}
-			mergedSlice := make([]string, 0, len(merged))
-			for p := range merged {
-				mergedSlice = append(mergedSlice, p)
-			}
-			slices.Sort(mergedSlice)
-			plan.Paths = mergedSlice
+			plan.Paths = unionCachedDirectPaths(d.Containers)
 		}
+
+		digest := extractDockerPlansDigest(cfg)
+		m.selfSyncMu.Lock()
+		m.lastSyncedPlans = digest
+		m.selfSyncMu.Unlock()
 
 		if proto.Equal(before, cfg) {
 			return nil, nil
 		}
 
 		cfg.Modno++
-		m.lastSelfModno.Store(cfg.Modno)
 		changed = true
 		return cfg, nil
 	})
@@ -448,7 +569,7 @@ func (m *Manager) ListContainers(ctx context.Context, forceRefresh bool) *v1.Lis
 	}
 }
 
-// PrepareBackup resolves direct paths and stages any archive-only mounts for a Docker plan before restic runs.
+// PrepareBackup resolves directly readable mount paths across all containers in a Docker plan before restic runs.
 func (m *Manager) PrepareBackup(ctx context.Context, plan *v1.Plan, _ bool) (*tasks.BackupPreparation, error) {
 	if plan == nil || plan.GetDocker() == nil {
 		return nil, nil
@@ -477,8 +598,8 @@ func (m *Manager) PrepareBackup(ctx context.Context, plan *v1.Plan, _ bool) (*ta
 	}
 
 	var resolved []resolvedTarget
+	var missingTargets []*v1.DockerContainerTarget
 	var knownInspects []ContainerInspect
-	missingCount := 0
 
 	for _, target := range plan.Docker.Containers {
 		if target == nil {
@@ -488,8 +609,8 @@ func (m *Manager) PrepareBackup(ctx context.Context, plan *v1.Plan, _ bool) (*ta
 		inspect, err := m.client.InspectContainer(ctx, containerName)
 		if err != nil {
 			if errors.Is(err, ErrContainerNotFound) {
-				missingCount++
-				logf("warning: container %q not found; skipping live mount inspection for this container", containerName)
+				missingTargets = append(missingTargets, target)
+				logf("warning: container %q not found; falling back to cached direct paths (%d)", containerName, len(target.CachedDirectPaths))
 				continue
 			}
 			return nil, fmt.Errorf("inspect docker container %q: %w", containerName, err)
@@ -502,30 +623,14 @@ func (m *Manager) PrepareBackup(ctx context.Context, plan *v1.Plan, _ bool) (*ta
 		knownInspects = append(knownInspects, *inspect)
 	}
 
-	if len(resolved) == 0 {
-		if missingCount > 0 && len(plan.Paths) > 0 {
-			logf("no configured containers found; falling back to %d configured direct path(s)", len(plan.Paths))
-			return &tasks.BackupPreparation{Paths: slices.Clone(plan.Paths)}, nil
-		}
-		return nil, fmt.Errorf("docker plan %q could not find any configured containers", plan.Id)
-	}
+	m.cacheMu.RLock()
+	hasSynced := m.hasSynced
+	inContainer := m.selfInContainer
+	mappings := slices.Clone(m.selfMappings)
+	m.cacheMu.RUnlock()
 
-	inContainer, mappings := m.detectSelfMappingsForBackup(ctx, knownInspects...)
-
-	stagingRoot := StagingPlanDir(m.dataDir, plan.Id)
-	stagedUsed := false
-	var cleanupOnce sync.Once
-	cleanup := func() error {
-		var cleanupErr error
-		cleanupOnce.Do(func() {
-			if stagedUsed {
-				logf("cleaning up docker staging directory %s", stagingRoot)
-				if err := os.RemoveAll(stagingRoot); err != nil {
-					cleanupErr = fmt.Errorf("remove docker staging dir %q: %w", stagingRoot, err)
-				}
-			}
-		})
-		return cleanupErr
+	if !hasSynced {
+		inContainer, mappings = m.detectSelfMappingsForBackup(ctx, knownInspects...)
 	}
 
 	seenPaths := make(map[string]bool)
@@ -537,75 +642,67 @@ func (m *Manager) PrepareBackup(ctx context.Context, plan *v1.Plan, _ bool) (*ta
 		}
 	}
 
+	for _, target := range missingTargets {
+		for _, p := range target.CachedDirectPaths {
+			addPath(p)
+		}
+	}
+
+	sawNeedsMount := false
 	for _, item := range resolved {
 		classified := make([]*v1.DockerMount, 0, len(item.inspect.Mounts))
 		for _, mp := range item.inspect.Mounts {
-			classified = append(classified, ClassifyMount(mp, inContainer, mappings, m.probeReadable))
+			mt := ClassifyMount(mp, inContainer, mappings, m.probeReadable)
+			classified = append(classified, mt)
+			if mt.AccessMode == v1.DockerMount_ACCESS_NEEDS_MOUNT {
+				wantDest := item.target.AutoSyncMounts || slices.Contains(item.target.MountDestinations, mt.Destination)
+				excluded := slices.Contains(item.target.ExcludedMountDestinations, mt.Destination)
+				if wantDest && !excluded {
+					sawNeedsMount = true
+					logf("warning: mount %s on %q requires direct read access: %s", mt.Destination, item.name, mt.MountHint)
+				}
+			}
 		}
 
 		effective := SelectEffectiveMounts(item.target, classified)
 		if len(effective) == 0 {
-			logf("warning: docker container %q matched 0 backupable mounts", item.name)
+			logf("warning: docker container %q matched 0 directly readable mounts", item.name)
 			continue
 		}
 
 		for _, mt := range effective {
-			switch mt.AccessMode {
-			case v1.DockerMount_ACCESS_DIRECT:
-				logf("using direct mount %s from %q -> %s", mt.Destination, item.name, mt.ResolvedPath)
-				addPath(mt.ResolvedPath)
-			case v1.DockerMount_ACCESS_DOCKER_ARCHIVE:
-				stagedUsed = true
-				targetDir := StagingPathForMount(m.dataDir, plan.Id, item.name, mt.Destination)
-				logf("staging %s mount %s from container %q to %s", mt.Type, mt.Destination, item.name, targetDir)
-
-				rc, err := m.client.ArchivePath(ctx, item.inspect.ID, mt.Destination)
-				if err != nil {
-					_ = cleanup()
-					return nil, fmt.Errorf("fetch docker archive for %s (%s): %w", item.name, mt.Destination, err)
-				}
-				stageErr := StageMountArchive(ctx, rc, targetDir)
-				_ = rc.Close()
-				if stageErr != nil {
-					_ = cleanup()
-					return nil, fmt.Errorf("stage docker archive for %s (%s): %w", item.name, mt.Destination, stageErr)
-				}
-				addPath(targetDir)
-			}
+			logf("using direct mount %s from %q -> %s", mt.Destination, item.name, mt.ResolvedPath)
+			addPath(mt.ResolvedPath)
 		}
 	}
 
+	if len(paths) == 0 && len(resolved) == 0 && allTargetsEmptyCache(plan.Docker.Containers) && len(plan.Paths) > 0 {
+		logf("no configured containers found; falling back to %d legacy configured direct path(s)", len(plan.Paths))
+		return &tasks.BackupPreparation{Paths: slices.Clone(plan.Paths)}, nil
+	}
+
 	if len(paths) == 0 {
-		_ = cleanup()
+		if sawNeedsMount {
+			return nil, fmt.Errorf("docker plan %q has no directly readable mounts (grant read-only host/volume mount access to Backrest)", plan.Id)
+		}
 		return nil, fmt.Errorf("docker plan %q matched 0 backupable paths across %d container(s)", plan.Id, len(plan.Docker.Containers))
 	}
 
 	return &tasks.BackupPreparation{
-		Paths:   paths,
-		Cleanup: cleanup,
+		Paths: paths,
 	}, nil
 }
 
 func (m *Manager) detectSelfMappingsForBackup(ctx context.Context, preinspected ...ContainerInspect) (bool, []PathMapping) {
-	byID := make(map[string]ContainerInspect, len(preinspected))
-	for _, insp := range preinspected {
-		byID[insp.ID] = insp
-	}
-	summaries, err := m.client.ListContainers(ctx, true)
-	if err != nil {
-		return m.selfDetect(preinspected)
-	}
-	inspects := make([]ContainerInspect, 0, len(summaries))
-	for _, s := range summaries {
-		if cached, ok := byID[s.ID]; ok {
-			inspects = append(inspects, cached)
-			continue
+	if selfID := readSelfContainerID(); selfID != "" {
+		for _, insp := range preinspected {
+			if insp.ID == selfID || strings.HasPrefix(insp.ID, selfID) {
+				return m.selfDetect([]ContainerInspect{insp})
+			}
 		}
-		insp, err := m.client.InspectContainer(ctx, s.ID)
-		if err != nil {
-			continue
+		if insp, err := m.client.InspectContainer(ctx, selfID); err == nil {
+			return m.selfDetect([]ContainerInspect{*insp})
 		}
-		inspects = append(inspects, *insp)
 	}
-	return m.selfDetect(inspects)
+	return m.selfDetect(preinspected)
 }

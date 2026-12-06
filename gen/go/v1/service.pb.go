@@ -88,10 +88,10 @@ func (DoRepoTaskRequest_Task) EnumDescriptor() ([]byte, []int) {
 type DockerMount_AccessMode int32
 
 const (
-	DockerMount_ACCESS_UNKNOWN        DockerMount_AccessMode = 0
-	DockerMount_ACCESS_DIRECT         DockerMount_AccessMode = 1 // Backrest can read resolved_path directly on disk.
-	DockerMount_ACCESS_DOCKER_ARCHIVE DockerMount_AccessMode = 2 // Not directly readable; staged via Docker archive API at backup time.
-	DockerMount_ACCESS_UNAVAILABLE    DockerMount_AccessMode = 3 // Ephemeral / non-backupable mount (e.g. tmpfs).
+	DockerMount_ACCESS_UNKNOWN     DockerMount_AccessMode = 0
+	DockerMount_ACCESS_DIRECT      DockerMount_AccessMode = 1 // Backrest can read resolved_path directly on disk.
+	DockerMount_ACCESS_NEEDS_MOUNT DockerMount_AccessMode = 2 // Volume/bind mount exists but is not directly readable by Backrest; user must grant read-only mount/filesystem access.
+	DockerMount_ACCESS_UNAVAILABLE DockerMount_AccessMode = 3 // Ephemeral / non-backupable mount (e.g. tmpfs, socket, virtual fs).
 )
 
 // Enum value maps for DockerMount_AccessMode.
@@ -99,14 +99,14 @@ var (
 	DockerMount_AccessMode_name = map[int32]string{
 		0: "ACCESS_UNKNOWN",
 		1: "ACCESS_DIRECT",
-		2: "ACCESS_DOCKER_ARCHIVE",
+		2: "ACCESS_NEEDS_MOUNT",
 		3: "ACCESS_UNAVAILABLE",
 	}
 	DockerMount_AccessMode_value = map[string]int32{
-		"ACCESS_UNKNOWN":        0,
-		"ACCESS_DIRECT":         1,
-		"ACCESS_DOCKER_ARCHIVE": 2,
-		"ACCESS_UNAVAILABLE":    3,
+		"ACCESS_UNKNOWN":     0,
+		"ACCESS_DIRECT":      1,
+		"ACCESS_NEEDS_MOUNT": 2,
+		"ACCESS_UNAVAILABLE": 3,
 	}
 )
 
@@ -1898,6 +1898,7 @@ type DockerMount struct {
 	ResolvedPath  string                 `protobuf:"bytes,7,opt,name=resolved_path,json=resolvedPath,proto3" json:"resolved_path,omitempty"`
 	Recommended   bool                   `protobuf:"varint,8,opt,name=recommended,proto3" json:"recommended,omitempty"`
 	SkipReason    string                 `protobuf:"bytes,9,opt,name=skip_reason,json=skipReason,proto3" json:"skip_reason,omitempty"`
+	MountHint     string                 `protobuf:"bytes,10,opt,name=mount_hint,json=mountHint,proto3" json:"mount_hint,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1991,6 +1992,13 @@ func (x *DockerMount) GetRecommended() bool {
 func (x *DockerMount) GetSkipReason() string {
 	if x != nil {
 		return x.SkipReason
+	}
+	return ""
+}
+
+func (x *DockerMount) GetMountHint() string {
+	if x != nil {
+		return x.MountHint
 	}
 	return ""
 }
@@ -2533,7 +2541,7 @@ const file_v1_service_proto_rawDesc = "" +
 	"isDatabase\x12'\n" +
 	"\x06mounts\x18\t \x03(\v2\x0f.v1.DockerMountR\x06mounts\x12\x19\n" +
 	"\bplan_ids\x18\n" +
-	" \x03(\tR\aplanIds\"\x8c\x03\n" +
+	" \x03(\tR\aplanIds\"\xa8\x03\n" +
 	"\vDockerMount\x12\x12\n" +
 	"\x04type\x18\x01 \x01(\tR\x04type\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x16\n" +
@@ -2545,12 +2553,15 @@ const file_v1_service_proto_rawDesc = "" +
 	"\rresolved_path\x18\a \x01(\tR\fresolvedPath\x12 \n" +
 	"\vrecommended\x18\b \x01(\bR\vrecommended\x12\x1f\n" +
 	"\vskip_reason\x18\t \x01(\tR\n" +
-	"skipReason\"f\n" +
+	"skipReason\x12\x1d\n" +
+	"\n" +
+	"mount_hint\x18\n" +
+	" \x01(\tR\tmountHint\"c\n" +
 	"\n" +
 	"AccessMode\x12\x12\n" +
 	"\x0eACCESS_UNKNOWN\x10\x00\x12\x11\n" +
-	"\rACCESS_DIRECT\x10\x01\x12\x19\n" +
-	"\x15ACCESS_DOCKER_ARCHIVE\x10\x02\x12\x16\n" +
+	"\rACCESS_DIRECT\x10\x01\x12\x16\n" +
+	"\x12ACCESS_NEEDS_MOUNT\x10\x02\x12\x16\n" +
 	"\x12ACCESS_UNAVAILABLE\x10\x032\xe2\v\n" +
 	"\bBackrest\x121\n" +
 	"\tGetConfig\x12\x16.google.protobuf.Empty\x1a\n" +

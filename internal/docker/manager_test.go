@@ -1,16 +1,20 @@
 package docker
 
 import (
-	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	v1 "github.com/garethgeorge/backrest/gen/go/v1"
 	"github.com/garethgeorge/backrest/internal/config"
@@ -37,10 +41,12 @@ func (r *mockRefresher) count() int {
 }
 
 type fakeDockerState struct {
-	mu         sync.Mutex
-	available  bool
-	containers map[string]ContainerInspect
-	archives   map[string][]byte
+	mu            sync.Mutex
+	available     bool
+	containers    map[string]ContainerInspect
+	failInspectID string
+	eventsCh      chan string
+	listCalls     atomic.Int32
 }
 
 func newFakeDockerServer(state *fakeDockerState) *httptest.Server {
@@ -57,7 +63,35 @@ func newFakeDockerServer(state *fakeDockerState) *httptest.Server {
 		switch r.URL.Path {
 		case "/version":
 			_, _ = w.Write([]byte(`{"Version":"29.0.0"}`))
+		case "/events":
+			state.mu.Lock()
+			ch := state.eventsCh
+			state.mu.Unlock()
+			if ch == nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case line, ok := <-ch:
+					if !ok {
+						return
+					}
+					_, _ = fmt.Fprintln(w, line)
+					if flusher, ok := w.(http.Flusher); ok {
+						flusher.Flush()
+					}
+				}
+			}
 		case "/containers/json":
+			state.listCalls.Add(1)
 			state.mu.Lock()
 			var list []ContainerSummary
 			for _, c := range state.containers {
@@ -76,23 +110,15 @@ func newFakeDockerServer(state *fakeDockerState) *httptest.Server {
 		default:
 			if len(r.URL.Path) > len("/containers/") {
 				rest := r.URL.Path[len("/containers/"):]
-				if idx := bytes.Index([]byte(rest), []byte("/archive")); idx != -1 {
-					idOrName := rest[:idx]
-					reqPath := r.URL.Query().Get("path")
-					state.mu.Lock()
-					payload, ok := state.archives[idOrName+":"+reqPath]
-					state.mu.Unlock()
-					if !ok {
-						w.WriteHeader(http.StatusNotFound)
-						_, _ = w.Write([]byte(`{"message":"archive not found"}`))
-						return
-					}
-					_, _ = w.Write(payload)
-					return
-				}
 				if idx := bytes.Index([]byte(rest), []byte("/json")); idx != -1 {
 					idOrName := rest[:idx]
 					state.mu.Lock()
+					if state.failInspectID != "" && idOrName == state.failInspectID {
+						state.mu.Unlock()
+						w.WriteHeader(http.StatusInternalServerError)
+						_, _ = w.Write([]byte(`{"message":"corrupt container metadata"}`))
+						return
+					}
 					var found *ContainerInspect
 					for _, c := range state.containers {
 						if c.ID == idOrName || NormalizeContainerName(c.Name) == NormalizeContainerName(idOrName) {
@@ -114,16 +140,6 @@ func newFakeDockerServer(state *fakeDockerState) *httptest.Server {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
-}
-
-func makeTarArchive(dirName, fileName string, content []byte) []byte {
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-	_ = tw.WriteHeader(&tar.Header{Name: dirName + "/", Mode: 0755, Typeflag: tar.TypeDir})
-	_ = tw.WriteHeader(&tar.Header{Name: dirName + "/" + fileName, Mode: 0644, Size: int64(len(content)), Typeflag: tar.TypeReg})
-	_, _ = tw.Write(content)
-	_ = tw.Close()
-	return buf.Bytes()
 }
 
 func TestManagerPollAndSyncDiffIdempotency(t *testing.T) {
@@ -209,10 +225,10 @@ func TestManagerPollAndSyncDiffIdempotency(t *testing.T) {
 		},
 	}
 	refresher := &mockRefresher{}
-	mgr := NewManager(NewClientWithHTTP(srv.Client(), srv.URL), cfgMgr, refresher, t.TempDir())
+	mgr := NewManager(NewClientWithHTTP(srv.Client(), srv.URL), cfgMgr, refresher)
 	mgr.selfDetect = func([]ContainerInspect) (bool, []PathMapping) { return false, nil }
 
-	// First sync populates Paths and Compose metadata for my-app, leaving missing-container intact.
+	// First sync populates Paths, CachedDirectPaths, and Compose metadata for my-app, leaving missing-container intact.
 	if err := mgr.PollAndSync(context.Background()); err != nil {
 		t.Fatalf("PollAndSync #1 error = %v", err)
 	}
@@ -230,8 +246,12 @@ func TestManagerPollAndSyncDiffIdempotency(t *testing.T) {
 	if len(appPlan.Paths) != 1 || appPlan.Paths[0] != directDir1 {
 		t.Fatalf("unexpected synced paths: %v", appPlan.Paths)
 	}
-	if appPlan.Docker.Containers[0].ComposeProject != "web" || appPlan.Docker.Containers[0].ComposeService != "db" {
-		t.Fatalf("unexpected synced compose metadata: %+v", appPlan.Docker)
+	target0 := appPlan.Docker.Containers[0]
+	if target0.ComposeProject != "web" || target0.ComposeService != "db" {
+		t.Fatalf("unexpected synced compose metadata: %+v", target0)
+	}
+	if !slices.Equal(target0.CachedDirectPaths, []string{directDir1}) {
+		t.Fatalf("expected CachedDirectPaths [%s], got %v", directDir1, target0.CachedDirectPaths)
 	}
 	missingPlan := config.FindPlan(cfg1, "docker-missing")
 	if len(missingPlan.Paths) != 1 || missingPlan.Paths[0] != "/existing/path" {
@@ -295,12 +315,11 @@ func TestManagerPollAndSyncDiffIdempotency(t *testing.T) {
 	}
 }
 
-func TestManagerPrepareBackupDirectAndArchiveStaging(t *testing.T) {
+func TestManagerPrepareBackupDirectAndNeedsMount(t *testing.T) {
 	directDir := filepath.Join(t.TempDir(), "bind-dir")
 	if err := os.MkdirAll(directDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	dataDir := t.TempDir()
 
 	state := &fakeDockerState{
 		available: true,
@@ -315,17 +334,25 @@ func TestManagerPrepareBackupDirectAndArchiveStaging(t *testing.T) {
 					{Type: "volume", Name: "vol-data", Source: "/unreadable/root/vol/_data", Destination: "/var/lib/app", RW: true},
 				},
 			},
-		},
-		archives: map[string][]byte{
-			"cid-svc:/var/lib/app": makeTarArchive("app", "db.sqlite", []byte("sqlite-bytes")),
+			"unreadable-only": {
+				ID:     "cid-unreadable",
+				Name:   "/unreadable-only",
+				State:  ContainerState{Status: "running", Running: true},
+				Config: ContainerConfig{Image: "myapp:1"},
+				Mounts: []MountPoint{
+					{Type: "volume", Name: "vol-secret", Source: "/var/lib/docker/volumes/vol-secret/_data", Destination: "/data", RW: true},
+				},
+			},
 		},
 	}
 	srv := newFakeDockerServer(state)
 	defer srv.Close()
 
-	mgr := NewManager(NewClientWithHTTP(srv.Client(), srv.URL), nil, nil, dataDir)
-	mgr.selfDetect = func([]ContainerInspect) (bool, []PathMapping) { return false, nil }
+	mgr := NewManager(NewClientWithHTTP(srv.Client(), srv.URL), nil, nil)
+	mgr.selfDetect = func([]ContainerInspect) (bool, []PathMapping) { return true, nil }
 	mgr.probeReadable = func(p string) bool { return p == directDir }
+	// Override translate host mapping just for directDir via inContainer=false.
+	mgr.selfDetect = func([]ContainerInspect) (bool, []PathMapping) { return false, nil }
 
 	plan := &v1.Plan{
 		Id:   "docker-svc",
@@ -346,33 +373,37 @@ func TestManagerPrepareBackupDirectAndArchiveStaging(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareBackup() error = %v", err)
 	}
-	if len(prep.Paths) != 2 {
-		t.Fatalf("expected 2 prepared paths, got %v", prep.Paths)
+	if !slices.Equal(prep.Paths, []string{directDir}) {
+		t.Fatalf("expected only direct path [%s], got %v", directDir, prep.Paths)
+	}
+	if prep.Cleanup != nil {
+		t.Fatalf("expected nil Cleanup for direct-only backup preparation")
 	}
 
-	expectedStaged := StagingPathForMount(dataDir, "docker-svc", "svc", "/var/lib/app")
-	gotBytes, err := os.ReadFile(filepath.Join(expectedStaged, "db.sqlite"))
-	if err != nil || string(gotBytes) != "sqlite-bytes" {
-		t.Fatalf("expected staged file contents, got (%q, %v)", string(gotBytes), err)
+	// Unreadable-only container fails with clear error rather than copying volumes to staging.
+	unreadablePlan := &v1.Plan{
+		Id:   "docker-unreadable",
+		Repo: "r1",
+		Docker: &v1.DockerPlanConfig{
+			Containers: []*v1.DockerContainerTarget{
+				{ContainerName: "unreadable-only", AutoSyncMounts: true},
+			},
+		},
 	}
-
-	if err := prep.Cleanup(); err != nil {
-		t.Fatalf("Cleanup() error = %v", err)
-	}
-	if _, err := os.Stat(StagingPlanDir(dataDir, "docker-svc")); !os.IsNotExist(err) {
-		t.Fatalf("expected staging dir to be removed, stat err = %v", err)
+	if _, err := mgr.PrepareBackup(ctx, unreadablePlan, false); err == nil {
+		t.Fatal("expected error for plan with no directly readable mounts")
 	}
 
 	// Missing container falls back to cached direct paths when present.
 	missingDirectPlan := &v1.Plan{
-		Id:    "docker-gone-direct",
-		Repo:  "r1",
-		Paths: []string{directDir},
+		Id:   "docker-gone-direct",
+		Repo: "r1",
 		Docker: &v1.DockerPlanConfig{
 			Containers: []*v1.DockerContainerTarget{
 				{
-					ContainerName:  "gone",
-					AutoSyncMounts: true,
+					ContainerName:     "gone",
+					AutoSyncMounts:    true,
+					CachedDirectPaths: []string{directDir},
 				},
 			},
 		},
@@ -381,12 +412,12 @@ func TestManagerPrepareBackupDirectAndArchiveStaging(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareBackup() fallback error = %v", err)
 	}
-	if len(prepFallback.Paths) != 1 || prepFallback.Paths[0] != directDir {
+	if !slices.Equal(prepFallback.Paths, []string{directDir}) {
 		t.Fatalf("unexpected fallback paths: %v", prepFallback.Paths)
 	}
 }
 
-func TestManagerMultiContainerPlanSyncAndStaging(t *testing.T) {
+func TestManagerMultiContainerStalePathsAndPartialFallback(t *testing.T) {
 	directDirA := filepath.Join(t.TempDir(), "dir-a")
 	directDirA2 := filepath.Join(t.TempDir(), "dir-a2")
 	directDirB := filepath.Join(t.TempDir(), "dir-b")
@@ -395,7 +426,6 @@ func TestManagerMultiContainerPlanSyncAndStaging(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	dataDir := t.TempDir()
 
 	state := &fakeDockerState{
 		available: true,
@@ -407,7 +437,7 @@ func TestManagerMultiContainerPlanSyncAndStaging(t *testing.T) {
 				Config: ContainerConfig{Image: "postgres:16"},
 				Mounts: []MountPoint{
 					{Type: "bind", Source: directDirA, Destination: "/config", RW: true},
-					{Type: "volume", Name: "vol-alpha", Source: "/unreadable/alpha", Destination: "/data", RW: true},
+					{Type: "bind", Source: directDirA2, Destination: "/extra", RW: true},
 				},
 			},
 			"beta": {
@@ -417,13 +447,8 @@ func TestManagerMultiContainerPlanSyncAndStaging(t *testing.T) {
 				Config: ContainerConfig{Image: "redis:7"},
 				Mounts: []MountPoint{
 					{Type: "bind", Source: directDirB, Destination: "/config", RW: true},
-					{Type: "volume", Name: "vol-beta", Source: "/unreadable/beta", Destination: "/data", RW: true},
 				},
 			},
-		},
-		archives: map[string][]byte{
-			"cid-alpha:/data": makeTarArchive("data", "alpha.txt", []byte("alpha-data")),
-			"cid-beta:/data":  makeTarArchive("data", "beta.txt", []byte("beta-data")),
 		},
 	}
 	srv := newFakeDockerServer(state)
@@ -451,9 +476,8 @@ func TestManagerMultiContainerPlanSyncAndStaging(t *testing.T) {
 			},
 		},
 	}
-	mgr := NewManager(NewClientWithHTTP(srv.Client(), srv.URL), cfgMgr, &mockRefresher{}, dataDir)
+	mgr := NewManager(NewClientWithHTTP(srv.Client(), srv.URL), cfgMgr, &mockRefresher{})
 	mgr.selfDetect = func([]ContainerInspect) (bool, []PathMapping) { return false, nil }
-	mgr.probeReadable = func(p string) bool { return p == directDirA || p == directDirA2 || p == directDirB }
 
 	if err := mgr.PollAndSync(context.Background()); err != nil {
 		t.Fatalf("PollAndSync #1 error = %v", err)
@@ -463,37 +487,23 @@ func TestManagerMultiContainerPlanSyncAndStaging(t *testing.T) {
 		t.Fatal(err)
 	}
 	hourly := config.FindPlan(cfg1, "docker-hourly")
-	if len(hourly.Paths) != 2 || hourly.Paths[0] != directDirA || hourly.Paths[1] != directDirB {
-		t.Fatalf("expected direct paths for both containers, got %v", hourly.Paths)
+	if want := []string{directDirA, directDirA2, directDirB}; !slices.Equal(hourly.Paths, want) {
+		t.Fatalf("got paths %v, want %v", hourly.Paths, want)
 	}
 
-	// PrepareBackup stages /data under separate container subdirectories without clobbering.
-	prep, err := mgr.PrepareBackup(context.Background(), hourly, false)
-	if err != nil {
-		t.Fatalf("PrepareBackup() error = %v", err)
-	}
-	if len(prep.Paths) != 4 {
-		t.Fatalf("expected 4 paths (2 direct + 2 staged), got %v", prep.Paths)
-	}
-	alphaBytes, err := os.ReadFile(filepath.Join(StagingPathForMount(dataDir, "docker-hourly", "alpha", "/data"), "alpha.txt"))
-	if err != nil || string(alphaBytes) != "alpha-data" {
-		t.Fatalf("unexpected alpha staged file: %q, %v", string(alphaBytes), err)
-	}
-	betaBytes, err := os.ReadFile(filepath.Join(StagingPathForMount(dataDir, "docker-hourly", "beta", "/data"), "beta.txt"))
-	if err != nil || string(betaBytes) != "beta-data" {
-		t.Fatalf("unexpected beta staged file: %q, %v", string(betaBytes), err)
-	}
-	if err := prep.Cleanup(); err != nil {
-		t.Fatalf("Cleanup() error = %v", err)
-	}
-
-	// Partial missing: temporarily remove beta while updating alpha's direct mounts.
+	// Remove beta from Docker (simulating offline/recreating sibling), AND exclude /extra on alpha.
 	state.mu.Lock()
 	delete(state.containers, "beta")
-	alpha := state.containers["alpha"]
-	alpha.Mounts = append(alpha.Mounts, MountPoint{Type: "bind", Source: directDirA2, Destination: "/extra", RW: true})
-	state.containers["alpha"] = alpha
 	state.mu.Unlock()
+
+	if err := cfgMgr.Transform(func(cfg *v1.Config) (*v1.Config, error) {
+		p := config.FindPlan(cfg, "docker-hourly")
+		p.Docker.Containers[0].ExcludedMountDestinations = []string{"/extra"}
+		// Simulate UI or partial sync still having directDirA2 in p.Paths before PollAndSync runs.
+		return cfg, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := mgr.PollAndSync(context.Background()); err != nil {
 		t.Fatalf("PollAndSync partial error = %v", err)
@@ -503,17 +513,209 @@ func TestManagerMultiContainerPlanSyncAndStaging(t *testing.T) {
 		t.Fatal(err)
 	}
 	hourly2 := config.FindPlan(cfg2, "docker-hourly")
-	if len(hourly2.Paths) != 3 {
-		t.Fatalf("expected 3 preserved+updated paths during partial absence, got %v", hourly2.Paths)
+	// Excluded directDirA2 must be dropped immediately while offline beta's directDirB is preserved.
+	wantAfterExclude := []string{directDirA, directDirB}
+	slices.Sort(wantAfterExclude)
+	if !slices.Equal(hourly2.Paths, wantAfterExclude) {
+		t.Fatalf("expected stale path dropped and offline sibling kept: got %v, want %v", hourly2.Paths, wantAfterExclude)
 	}
 
-	// PrepareBackup continues with warning when one container is missing.
+	// PrepareBackup when alpha is live and beta is 404 keeps BOTH alpha's live mount and beta's CachedDirectPaths.
 	prepPartial, err := mgr.PrepareBackup(context.Background(), hourly2, false)
 	if err != nil {
 		t.Fatalf("PrepareBackup partial error = %v", err)
 	}
-	_ = prepPartial.Cleanup()
-	if len(prepPartial.Paths) != 3 { // alpha has 2 direct + 1 staged
-		t.Fatalf("expected 3 paths for surviving container alpha, got %v", prepPartial.Paths)
+	gotPrepared := slices.Clone(prepPartial.Paths)
+	slices.Sort(gotPrepared)
+	if !slices.Equal(gotPrepared, wantAfterExclude) {
+		t.Fatalf("expected prepared paths %v, got %v", wantAfterExclude, gotPrepared)
+	}
+
+	// Even if alpha is removed from the plan while beta is offline, plan.Paths must drop directDirA.
+	if err := cfgMgr.Transform(func(cfg *v1.Config) (*v1.Config, error) {
+		p := config.FindPlan(cfg, "docker-hourly")
+		p.Docker.Containers = []*v1.DockerContainerTarget{p.Docker.Containers[1]} // beta only
+		return cfg, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.PollAndSync(context.Background()); err != nil {
+		t.Fatalf("PollAndSync after container removal error = %v", err)
+	}
+	cfg3, err := cfgMgr.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hourly3 := config.FindPlan(cfg3, "docker-hourly")
+	if !slices.Equal(hourly3.Paths, []string{directDirB}) {
+		t.Fatalf("expected only beta's cached path [%s] after removing alpha, got %v", directDirB, hourly3.Paths)
+	}
+}
+
+func TestManagerRunEventDebounceAndOnChange(t *testing.T) {
+	directDir := filepath.Join(t.TempDir(), "data")
+	if err := os.MkdirAll(directDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	eventsCh := make(chan string, 10)
+	state := &fakeDockerState{
+		available: true,
+		eventsCh:  eventsCh,
+		containers: map[string]ContainerInspect{
+			"app": {
+				ID:     "cid-app",
+				Name:   "/app",
+				State:  ContainerState{Status: "running", Running: true},
+				Config: ContainerConfig{Image: "nginx:1"},
+				Mounts: []MountPoint{
+					{Type: "bind", Source: directDir, Destination: "/usr/share/nginx/html", RW: true},
+				},
+			},
+		},
+	}
+	srv := newFakeDockerServer(state)
+	defer srv.Close()
+
+	cfgMgr := &config.ConfigManager{
+		Store: &config.MemoryStore{
+			Config: &v1.Config{
+				Version:  migrations.CurrentVersion,
+				Modno:    1,
+				Instance: "test-inst",
+				Repos:    []*v1.Repo{{Id: "r1", Uri: "file:///tmp/repo", Guid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+			},
+		},
+	}
+
+	mgr := NewManager(NewClientWithHTTP(srv.Client(), srv.URL), cfgMgr, &mockRefresher{})
+	mgr.eventDebounce = 60 * time.Millisecond
+	mgr.eventBackoffMin = 20 * time.Millisecond
+	mgr.selfDetect = func([]ContainerInspect) (bool, []PathMapping) { return false, nil }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mgr.Run(ctx)
+	}()
+
+	// Startup triggers exactly 1 initial poll.
+	deadline := time.Now().Add(2 * time.Second)
+	for state.listCalls.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := state.listCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 startup poll, got %d", got)
+	}
+
+	// Idle window: no extra polls without events or config changes.
+	time.Sleep(120 * time.Millisecond)
+	if got := state.listCalls.Load(); got != 1 {
+		t.Fatalf("expected no idle polls, got %d", got)
+	}
+
+	// Burst of 5 Docker container events coalesces into 1 debounced poll.
+	for range 5 {
+		eventsCh <- `{"Type":"container","Action":"start"}`
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for state.listCalls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := state.listCalls.Load(); got != 2 {
+		t.Fatalf("expected burst to coalesce into 1 debounced poll (total 2), got %d", got)
+	}
+
+	// External config change adding a Docker plan triggers an immediate sync.
+	if err := cfgMgr.Transform(func(cfg *v1.Config) (*v1.Config, error) {
+		cfg.Plans = []*v1.Plan{
+			{
+				Id:   "docker-app",
+				Repo: "r1",
+				Docker: &v1.DockerPlanConfig{
+					Containers: []*v1.DockerContainerTarget{
+						{ContainerName: "app", AutoSyncMounts: true},
+					},
+				},
+			},
+		}
+		cfg.Modno++
+		return cfg, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cfg, _ := cfgMgr.Get()
+		if p := config.FindPlan(cfg, "docker-app"); p != nil && slices.Equal(p.Paths, []string{directDir}) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cfgFinal, _ := cfgMgr.Get()
+	p := config.FindPlan(cfgFinal, "docker-app")
+	if p == nil || !slices.Equal(p.Paths, []string{directDir}) {
+		t.Fatalf("expected OnChange sync to populate plan paths, got %+v", p)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Manager.Run did not exit cleanly after ctx cancel")
+	}
+}
+
+func TestManagerSingleContainerInspectErrorDoesNotBreakDiscovery(t *testing.T) {
+	state := &fakeDockerState{
+		available:     true,
+		failInspectID: "cid-bad",
+		containers: map[string]ContainerInspect{
+			"good": {
+				ID:     "cid-good",
+				Name:   "/good",
+				State:  ContainerState{Status: "running", Running: true},
+				Config: ContainerConfig{Image: "nginx:1"},
+			},
+			"bad": {
+				ID:     "cid-bad",
+				Name:   "/bad",
+				State:  ContainerState{Status: "running", Running: true},
+				Config: ContainerConfig{Image: "nginx:1"},
+			},
+		},
+	}
+	srv := newFakeDockerServer(state)
+	defer srv.Close()
+
+	mgr := NewManager(NewClientWithHTTP(srv.Client(), srv.URL), nil, nil)
+	mgr.selfDetect = func([]ContainerInspect) (bool, []PathMapping) { return false, nil }
+
+	resp := mgr.ListContainers(context.Background(), true)
+	if !resp.Available {
+		t.Fatalf("expected daemon to remain available despite single container inspect error, got error %q", resp.Error)
+	}
+	if len(resp.Containers) != 1 || resp.Containers[0].Name != "good" {
+		t.Fatalf("expected [good] container, got %+v", resp.Containers)
+	}
+}
+
+func TestManagerPrepareBackupErrorsHandled(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(NewClientWithHTTP(srv.Client(), srv.URL), nil, nil)
+	_, err := mgr.PrepareBackup(context.Background(), &v1.Plan{
+		Id:     "p",
+		Repo:   "r",
+		Docker: &v1.DockerPlanConfig{Containers: []*v1.DockerContainerTarget{{ContainerName: "c", AutoSyncMounts: true}}},
+	}, false)
+	if err == nil || errors.Is(err, ErrContainerNotFound) {
+		t.Fatalf("expected 500 inspect error, got %v", err)
 	}
 }

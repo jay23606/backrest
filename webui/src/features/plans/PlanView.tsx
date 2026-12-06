@@ -29,6 +29,7 @@ import * as m from "../../paraglide/messages";
 import { OperationListView } from "../operations/OperationListView";
 import { OperationTreeView } from "../operations/OperationTreeView";
 import { DockerContainerBanner } from "../containers/DockerPlanControls";
+import { normalizeContainerName } from "../containers/dockerPlanUtils";
 import { useDockerContainers } from "../containers/useDockerContainers";
 
 export const PlanView = ({ plan }: React.PropsWithChildren<{ plan: Plan }>) => {
@@ -39,7 +40,7 @@ export const PlanView = ({ plan }: React.PropsWithChildren<{ plan: Plan }>) => {
   const containersByName = useMemo(() => {
     const map: Record<string, DockerContainer> = {};
     for (const c of containers) {
-      map[c.name.trim().replace(/^\/+/, "")] = c;
+      map[normalizeContainerName(c.name)] = c;
     }
     return map;
   }, [containers]);

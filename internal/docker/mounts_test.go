@@ -1,6 +1,9 @@
 package docker
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	v1 "github.com/garethgeorge/backrest/gen/go/v1"
@@ -103,10 +106,14 @@ func TestDetectSelfContainerWith(t *testing.T) {
 		t.Errorf("unexpected mapping sort order: %+v", mappings)
 	}
 
-	// Containerized fallback by hostname when cgroup ID unavailable.
+	// Containerized fallback matches strictly against ShortID(ID), NOT Config.Hostname collisions.
 	inCont, mappings = detectSelfContainerWith(true, "", "backrest", containers)
+	if !inCont || len(mappings) != 0 {
+		t.Fatalf("expected arbitrary Config.Hostname collision to not match, got inCont=%v mappings=%+v", inCont, mappings)
+	}
+	inCont, mappings = detectSelfContainerWith(true, "", "aaaa1111bbbb", containers)
 	if !inCont || len(mappings) != 2 {
-		t.Fatalf("expected hostname match inside container, got inCont=%v mappings=%+v", inCont, mappings)
+		t.Fatalf("expected ShortID hostname match inside container, got inCont=%v mappings=%+v", inCont, mappings)
 	}
 }
 
@@ -125,26 +132,38 @@ func TestClassifyMount(t *testing.T) {
 		}
 	})
 
-	t.Run("docker socket is not recommended", func(t *testing.T) {
+	t.Run("docker socket is unavailable and not recommended", func(t *testing.T) {
 		got := ClassifyMount(MountPoint{
 			Type:        "bind",
 			Source:      "/var/run/docker.sock",
 			Destination: "/var/run/docker.sock",
 			RW:          false,
 		}, false, nil, alwaysReadable)
-		if got.Recommended || got.SkipReason != "socket" {
-			t.Fatalf("expected socket skip reason, got %+v", got)
+		if got.AccessMode != v1.DockerMount_ACCESS_UNAVAILABLE || got.Recommended || got.SkipReason != "socket" {
+			t.Fatalf("expected unavailable socket mount, got %+v", got)
 		}
 	})
 
-	t.Run("system path is not recommended", func(t *testing.T) {
+	t.Run("virtual proc mount is unavailable", func(t *testing.T) {
+		got := ClassifyMount(MountPoint{
+			Type:        "bind",
+			Source:      "/proc/cpuinfo",
+			Destination: "/proc/cpuinfo",
+			RW:          false,
+		}, false, nil, alwaysReadable)
+		if got.AccessMode != v1.DockerMount_ACCESS_UNAVAILABLE || got.Recommended || got.SkipReason != "system path" {
+			t.Fatalf("expected unavailable /proc mount, got %+v", got)
+		}
+	})
+
+	t.Run("system path file is not recommended", func(t *testing.T) {
 		got := ClassifyMount(MountPoint{
 			Type:        "bind",
 			Source:      "/etc/localtime",
 			Destination: "/etc/localtime",
 			RW:          false,
 		}, false, nil, alwaysReadable)
-		if got.Recommended || got.SkipReason != "system path" {
+		if got.Recommended || got.SkipReason != "system path" || got.AccessMode != v1.DockerMount_ACCESS_DIRECT {
 			t.Fatalf("expected system path skip reason, got %+v", got)
 		}
 	})
@@ -161,16 +180,31 @@ func TestClassifyMount(t *testing.T) {
 		}
 	})
 
-	t.Run("unreadable volume falls back to Docker Archive", func(t *testing.T) {
+	t.Run("unreadable volume inside container reports ACCESS_NEEDS_MOUNT and hint", func(t *testing.T) {
 		got := ClassifyMount(MountPoint{
 			Type:        "volume",
 			Name:        "pgdata",
 			Source:      "/var/lib/docker/volumes/pgdata/_data",
 			Destination: "/var/lib/postgresql/data",
 			RW:          true,
-		}, false, nil, neverReadable)
-		if !got.Recommended || got.AccessMode != v1.DockerMount_ACCESS_DOCKER_ARCHIVE || got.ResolvedPath != "" {
-			t.Fatalf("expected archive fallback, got %+v", got)
+		}, true, mappings, neverReadable)
+		if got.Recommended || got.AccessMode != v1.DockerMount_ACCESS_NEEDS_MOUNT || got.ResolvedPath != "" {
+			t.Fatalf("expected ACCESS_NEEDS_MOUNT, got %+v", got)
+		}
+		if !strings.Contains(got.MountHint, "/var/lib/docker/volumes:/var/lib/docker/volumes:ro") {
+			t.Fatalf("expected volume mount hint, got %q", got.MountHint)
+		}
+	})
+
+	t.Run("unreadable bind inside container reports specific bind hint", func(t *testing.T) {
+		got := ClassifyMount(MountPoint{
+			Type:        "bind",
+			Source:      "/opt/media",
+			Destination: "/media",
+			RW:          true,
+		}, true, mappings, neverReadable)
+		if got.AccessMode != v1.DockerMount_ACCESS_NEEDS_MOUNT || !strings.Contains(got.MountHint, "/opt/media:/opt/media:ro") {
+			t.Fatalf("expected bind mount hint, got %+v", got)
 		}
 	})
 
@@ -185,6 +219,23 @@ func TestClassifyMount(t *testing.T) {
 			t.Fatalf("expected direct translated path, got %+v", got)
 		}
 	})
+}
+
+func TestProbeReadableRegularAndDir(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "ok.txt")
+	if err := os.WriteFile(file, []byte("ok"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !ProbeReadable(dir) {
+		t.Fatalf("expected dir to be readable")
+	}
+	if !ProbeReadable(file) {
+		t.Fatalf("expected regular file to be readable")
+	}
+	if ProbeReadable(filepath.Join(dir, "missing")) {
+		t.Fatalf("expected missing path not readable")
+	}
 }
 
 func TestIsDatabaseImage(t *testing.T) {
@@ -211,14 +262,14 @@ func TestIsDatabaseImage(t *testing.T) {
 func TestSelectEffectiveMounts(t *testing.T) {
 	mounts := []*v1.DockerMount{
 		{Destination: "/data", Recommended: true, AccessMode: v1.DockerMount_ACCESS_DIRECT, ResolvedPath: "/srv/data"},
-		{Destination: "/cache", Recommended: true, AccessMode: v1.DockerMount_ACCESS_DOCKER_ARCHIVE},
+		{Destination: "/unreadable-vol", Recommended: false, AccessMode: v1.DockerMount_ACCESS_NEEDS_MOUNT, MountHint: "Mount /var/lib/docker/volumes:/var/lib/docker/volumes:ro"},
 		{Destination: "/ro-cfg", Recommended: false, AccessMode: v1.DockerMount_ACCESS_DIRECT, ResolvedPath: "/srv/ro"},
 		{Destination: "/tmp", Recommended: false, AccessMode: v1.DockerMount_ACCESS_UNAVAILABLE},
 	}
 
 	autoGot := SelectEffectiveMounts(&v1.DockerContainerTarget{
 		AutoSyncMounts:            true,
-		ExcludedMountDestinations: []string{"/cache"},
+		ExcludedMountDestinations: []string{"/unreadable-vol"},
 		MountDestinations:         []string{"/ro-cfg"},
 	}, mounts)
 	if len(autoGot) != 2 || autoGot[0].Destination != "/data" || autoGot[1].Destination != "/ro-cfg" {
@@ -227,9 +278,9 @@ func TestSelectEffectiveMounts(t *testing.T) {
 
 	manualGot := SelectEffectiveMounts(&v1.DockerContainerTarget{
 		AutoSyncMounts:    false,
-		MountDestinations: []string{"/cache", "/tmp"},
+		MountDestinations: []string{"/unreadable-vol", "/ro-cfg", "/tmp"},
 	}, mounts)
-	if len(manualGot) != 1 || manualGot[0].Destination != "/cache" {
-		t.Fatalf("unexpected manual selection: %+v", manualGot)
+	if len(manualGot) != 1 || manualGot[0].Destination != "/ro-cfg" {
+		t.Fatalf("unexpected manual selection (must skip ACCESS_NEEDS_MOUNT): %+v", manualGot)
 	}
 }

@@ -26,6 +26,7 @@ import (
 	"github.com/garethgeorge/backrest/internal/config"
 	"github.com/garethgeorge/backrest/internal/docker"
 	"github.com/garethgeorge/backrest/internal/env"
+	"github.com/garethgeorge/backrest/internal/hook/types"
 	"github.com/garethgeorge/backrest/internal/kvstore"
 	"github.com/garethgeorge/backrest/internal/logstore"
 	"github.com/garethgeorge/backrest/internal/metric"
@@ -128,7 +129,9 @@ func runApp() {
 	}
 	syncMgr := syncapi.NewSyncManager(configMgr, opLog, orch, peerStateManager)
 	authenticator := newAuthenticator(configMgr)
-	dockerMgr := docker.NewManager(docker.NewClientFromEnv(), configMgr, orch, env.DataDir())
+	dockerClient := docker.NewClientFromEnv()
+	types.SetDockerClient(dockerClient)
+	dockerMgr := docker.NewManager(dockerClient, configMgr, orch)
 	orch.SetBackupPreparer(dockerMgr)
 
 	// Start background services

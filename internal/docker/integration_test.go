@@ -69,7 +69,7 @@ func TestDockerDaemonIntegration(t *testing.T) {
 		_ = exec.Command("docker", "rm", "-f", containerName).Run()
 	})
 
-	mgr := NewManager(client, nil, nil, t.TempDir())
+	mgr := NewManager(client, nil, nil)
 	resp := mgr.ListContainers(ctx, true)
 	if !resp.Available {
 		t.Fatalf("expected daemon available, got error %q", resp.Error)
@@ -89,6 +89,24 @@ func TestDockerDaemonIntegration(t *testing.T) {
 		t.Fatalf("expected at least 2 mounts, got %+v", found.Mounts)
 	}
 
+	var bindFound, volNeedsMount bool
+	for _, mt := range found.Mounts {
+		if mt.Destination == "/binddata" && mt.AccessMode == v1.DockerMount_ACCESS_DIRECT {
+			bindFound = true
+		}
+		if mt.Destination == "/voldata" {
+			// When /var/lib/docker/volumes is root-owned (typical non-root install), expect ACCESS_NEEDS_MOUNT with hint.
+			if mt.AccessMode == v1.DockerMount_ACCESS_NEEDS_MOUNT {
+				volNeedsMount = mt.MountHint != ""
+			} else if mt.AccessMode == v1.DockerMount_ACCESS_DIRECT {
+				volNeedsMount = true
+			}
+		}
+	}
+	if !bindFound || !volNeedsMount {
+		t.Fatalf("unexpected mount classification on live daemon: %+v", found.Mounts)
+	}
+
 	plan := &v1.Plan{
 		Id:   "docker-" + containerName,
 		Repo: "local",
@@ -105,9 +123,11 @@ func TestDockerDaemonIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareBackup() error = %v", err)
 	}
-	defer func() { _ = prep.Cleanup() }()
+	if prep.Cleanup != nil {
+		_ = prep.Cleanup()
+	}
 
-	if len(prep.Paths) != 2 {
-		t.Fatalf("expected 2 prepared paths (bind + archive volume), got %v", prep.Paths)
+	if len(prep.Paths) < 1 || prep.Paths[0] != bindDir {
+		t.Fatalf("expected direct bind path %q in %v", bindDir, prep.Paths)
 	}
 }

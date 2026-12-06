@@ -303,9 +303,9 @@ message DockerContainer {
 message DockerMount {
   enum AccessMode {
     ACCESS_UNKNOWN = 0;
-    ACCESS_DIRECT = 1;         // Backrest can read resolved_path directly on disk.
-    ACCESS_DOCKER_ARCHIVE = 2; // Not directly readable; staged via Docker archive API at backup time.
-    ACCESS_UNAVAILABLE = 3;    // Ephemeral / non-backupable mount (e.g. tmpfs).
+    ACCESS_DIRECT = 1;      // Backrest can read resolved_path directly on disk.
+    ACCESS_NEEDS_MOUNT = 2; // Volume/bind mount exists but is not directly readable by Backrest; user must grant read-only mount/filesystem access.
+    ACCESS_UNAVAILABLE = 3; // Ephemeral / non-backupable mount (e.g. tmpfs, socket, virtual fs).
   }
   string type = 1;
   string name = 2;
@@ -316,4 +316,5 @@ message DockerMount {
   string resolved_path = 7;
   bool recommended = 8;
   string skip_reason = 9;
+  string mount_hint = 10;
 }
