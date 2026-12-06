@@ -47,6 +47,7 @@ const dockerFlowStateTTL = 24 * time.Hour
 type dockerHandler struct {
 	clientMu sync.Mutex
 	client   *docker.Client
+	isSelf   func(docker.ContainerInspect) bool
 
 	flowMu sync.Mutex
 	flows  map[dockerFlowKey]*dockerFlowState
@@ -77,6 +78,16 @@ func (h *dockerHandler) getClient() *docker.Client {
 		h.client = docker.NewClientFromEnv()
 	}
 	return h.client
+}
+
+func (h *dockerHandler) checkSelf(insp docker.ContainerInspect) bool {
+	h.clientMu.Lock()
+	fn := h.isSelf
+	h.clientMu.Unlock()
+	if fn != nil {
+		return fn(insp)
+	}
+	return docker.IsSelfContainer(insp)
 }
 
 func (h *dockerHandler) Name() string {
@@ -262,6 +273,10 @@ func (h *dockerHandler) executeStop(
 			rollback()
 			return fmt.Errorf("inspect container %q before STOP: %w", target, err)
 		}
+		if h.checkSelf(*insp) {
+			logf("warning: skipping STOP for %q: refusing to stop Backrest's own container", target)
+			continue
+		}
 		if !insp.State.Running {
 			logf("skipping STOP for %q: already stopped (state=%s)", target, insp.State.Status)
 			continue
@@ -347,6 +362,10 @@ func (h *dockerHandler) executePause(
 			}
 			rollback()
 			return fmt.Errorf("inspect container %q before PAUSE: %w", target, err)
+		}
+		if h.checkSelf(*insp) {
+			logf("warning: skipping PAUSE for %q: refusing to pause Backrest's own container", target)
+			continue
 		}
 		if !insp.State.Running || insp.State.Paused {
 			logf("skipping PAUSE for %q (running=%v, paused=%v)", target, insp.State.Running, insp.State.Paused)

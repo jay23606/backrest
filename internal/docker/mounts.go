@@ -30,26 +30,34 @@ func DetectSelfContainer(containers []ContainerInspect) (bool, []PathMapping) {
 	return detectSelfContainerWith(inContainerEnv, selfID, hostname, containers)
 }
 
+// IsSelfContainer reports whether insp appears to be the Backrest process's own container.
+func IsSelfContainer(insp ContainerInspect) bool {
+	inContainerEnv := fileExists("/.dockerenv") || fileExists("/run/.containerenv")
+	selfID := readSelfContainerID()
+	hostname, _ := os.Hostname()
+	return isSelfContainerWith(inContainerEnv, selfID, hostname, insp)
+}
+
+func isSelfContainerWith(inContainerEnv bool, selfID, hostname string, insp ContainerInspect) bool {
+	if (!inContainerEnv && selfID == "") || insp.ID == "" {
+		return false
+	}
+	if selfID != "" {
+		return insp.ID == selfID || strings.HasPrefix(insp.ID, selfID) || strings.HasPrefix(selfID, insp.ID)
+	}
+	return inContainerEnv && hostname != "" && ShortID(insp.ID) == hostname
+}
+
 func detectSelfContainerWith(inContainerEnv bool, selfID, hostname string, containers []ContainerInspect) (bool, []PathMapping) {
 	if !inContainerEnv && selfID == "" {
 		return false, nil
 	}
 
 	var matched *ContainerInspect
-	if selfID != "" {
-		for i := range containers {
-			if containers[i].ID == selfID || strings.HasPrefix(containers[i].ID, selfID) {
-				matched = &containers[i]
-				break
-			}
-		}
-	}
-	if matched == nil && inContainerEnv && hostname != "" {
-		for i := range containers {
-			if ShortID(containers[i].ID) == hostname {
-				matched = &containers[i]
-				break
-			}
+	for i := range containers {
+		if isSelfContainerWith(inContainerEnv, selfID, hostname, containers[i]) {
+			matched = &containers[i]
+			break
 		}
 	}
 

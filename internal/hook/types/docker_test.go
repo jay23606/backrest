@@ -1,6 +1,7 @@
 package types
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 
 	v1 "github.com/garethgeorge/backrest/gen/go/v1"
 	"github.com/garethgeorge/backrest/internal/docker"
+	"github.com/garethgeorge/backrest/internal/orchestrator/logging"
 	"github.com/garethgeorge/backrest/internal/orchestrator/tasks"
 )
 
@@ -332,5 +334,114 @@ func TestDockerHookReadOnlySocketError(t *testing.T) {
 	}, tasks.HookVars{Plan: &v1.Plan{Id: "p-ro"}}, nil, v1.Hook_CONDITION_SNAPSHOT_START)
 	if err == nil || !strings.Contains(err.Error(), "read-write Docker socket") {
 		t.Fatalf("expected actionable read-write socket error, got %v", err)
+	}
+}
+
+func TestDockerHookRefusesToStopOrPauseSelfContainer(t *testing.T) {
+	state := &fakeHookDockerServer{
+		containers: map[string]*hookTestContainer{
+			"backrest": {id: "id-backrest", name: "backrest", running: true},
+			"pg":       {id: "id-pg", name: "pg", running: true},
+		},
+	}
+	setupDockerHookTest(t, state)
+
+	defaultDockerHandler.clientMu.Lock()
+	defaultDockerHandler.isSelf = func(insp docker.ContainerInspect) bool {
+		return insp.ID == "id-backrest"
+	}
+	defaultDockerHandler.clientMu.Unlock()
+	t.Cleanup(func() {
+		defaultDockerHandler.clientMu.Lock()
+		defaultDockerHandler.isSelf = nil
+		defaultDockerHandler.clientMu.Unlock()
+	})
+
+	plan := &v1.Plan{
+		Id:   "p-self",
+		Repo: "r1",
+		Docker: &v1.DockerPlanConfig{
+			Containers: []*v1.DockerContainerTarget{
+				{ContainerName: "backrest", AutoSyncMounts: true},
+				{ContainerName: "pg", AutoSyncMounts: true},
+			},
+		},
+	}
+
+	handler, err := DefaultRegistry().GetHandler(&v1.Hook{Action: &v1.Hook_ActionDocker{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var stopLogs bytes.Buffer
+	ctxStop := logging.ContextWithWriter(ContextWithFlowID(context.Background(), 101), &stopLogs)
+	if err := handler.Execute(ctxStop, &v1.Hook{
+		Conditions: []v1.Hook_Condition{v1.Hook_CONDITION_SNAPSHOT_START},
+		Action:     &v1.Hook_ActionDocker{ActionDocker: &v1.Hook_Docker{Action: v1.Hook_Docker_ACTION_STOP}},
+	}, tasks.HookVars{Plan: plan}, nil, v1.Hook_CONDITION_SNAPSHOT_START); err != nil {
+		t.Fatalf("STOP error = %v", err)
+	}
+
+	if !state.containers["backrest"].running {
+		t.Fatal("backrest container must remain running")
+	}
+	if state.containers["pg"].running {
+		t.Fatal("pg container should have been stopped")
+	}
+	if !strings.Contains(stopLogs.String(), "refusing to stop Backrest's own container") {
+		t.Fatalf("expected self-stop warning log, got %q", stopLogs.String())
+	}
+
+	if err := handler.Execute(ContextWithFlowID(context.Background(), 101), &v1.Hook{
+		Conditions: []v1.Hook_Condition{v1.Hook_CONDITION_SNAPSHOT_END},
+		Action:     &v1.Hook_ActionDocker{ActionDocker: &v1.Hook_Docker{Action: v1.Hook_Docker_ACTION_START, OnlyRestoreAffected: true}},
+	}, tasks.HookVars{Plan: plan}, nil, v1.Hook_CONDITION_SNAPSHOT_END); err != nil {
+		t.Fatalf("START error = %v", err)
+	}
+	if !state.containers["pg"].running {
+		t.Fatal("pg should be restarted")
+	}
+
+	var pauseLogs bytes.Buffer
+	ctxPause := logging.ContextWithWriter(ContextWithFlowID(context.Background(), 102), &pauseLogs)
+	if err := handler.Execute(ctxPause, &v1.Hook{
+		Conditions: []v1.Hook_Condition{v1.Hook_CONDITION_SNAPSHOT_START},
+		Action:     &v1.Hook_ActionDocker{ActionDocker: &v1.Hook_Docker{Action: v1.Hook_Docker_ACTION_PAUSE}},
+	}, tasks.HookVars{Plan: plan}, nil, v1.Hook_CONDITION_SNAPSHOT_START); err != nil {
+		t.Fatalf("PAUSE error = %v", err)
+	}
+
+	if state.containers["backrest"].paused {
+		t.Fatal("backrest container must remain unpaused")
+	}
+	if !state.containers["pg"].paused {
+		t.Fatal("pg container should have been paused")
+	}
+	if !strings.Contains(pauseLogs.String(), "refusing to pause Backrest's own container") {
+		t.Fatalf("expected self-pause warning log, got %q", pauseLogs.String())
+	}
+
+	if err := handler.Execute(ContextWithFlowID(context.Background(), 102), &v1.Hook{
+		Conditions: []v1.Hook_Condition{v1.Hook_CONDITION_SNAPSHOT_END},
+		Action:     &v1.Hook_ActionDocker{ActionDocker: &v1.Hook_Docker{Action: v1.Hook_Docker_ACTION_UNPAUSE, OnlyRestoreAffected: true}},
+	}, tasks.HookVars{Plan: plan}, nil, v1.Hook_CONDITION_SNAPSHOT_END); err != nil {
+		t.Fatalf("UNPAUSE error = %v", err)
+	}
+	if state.containers["pg"].paused {
+		t.Fatal("pg should be unpaused")
+	}
+
+	state.mu.Lock()
+	calls := slices.Clone(state.calls)
+	state.mu.Unlock()
+	for _, forbidden := range []string{
+		"POST /containers/id-backrest/stop",
+		"POST /containers/id-backrest/pause",
+		"POST /containers/backrest/start",
+		"POST /containers/backrest/unpause",
+	} {
+		if slices.Contains(calls, forbidden) {
+			t.Fatalf("unexpected call %q on self container: %v", forbidden, calls)
+		}
 	}
 }

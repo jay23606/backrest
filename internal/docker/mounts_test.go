@@ -117,6 +117,38 @@ func TestDetectSelfContainerWith(t *testing.T) {
 	}
 }
 
+func TestIsSelfContainerWith(t *testing.T) {
+	backrest := ContainerInspect{
+		ID:     "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000",
+		Name:   "/backrest",
+		Config: ContainerConfig{Hostname: "backrest"},
+	}
+	other := ContainerInspect{
+		ID:     "1111111111112222222222223333333333334444444444445555555555556666",
+		Name:   "/other",
+		Config: ContainerConfig{Hostname: "backrest"},
+	}
+
+	if isSelfContainerWith(false, "", "aaaa1111bbbb", backrest) {
+		t.Fatal("host install must return false when not in container env and selfID is empty")
+	}
+	if !isSelfContainerWith(true, backrest.ID, "other-host", backrest) {
+		t.Fatal("full cgroup selfID should match")
+	}
+	if !isSelfContainerWith(true, "aaaa1111bbbb", "other-host", backrest) {
+		t.Fatal("prefix selfID should match")
+	}
+	if isSelfContainerWith(true, backrest.ID, "backrest", other) {
+		t.Fatal("non-matching selfID must return false")
+	}
+	if !isSelfContainerWith(true, "", "aaaa1111bbbb", backrest) {
+		t.Fatal("ShortID hostname match inside container should return true")
+	}
+	if isSelfContainerWith(true, "", "backrest", other) {
+		t.Fatal("arbitrary Config.Hostname collision must return false")
+	}
+}
+
 func TestClassifyMount(t *testing.T) {
 	alwaysReadable := func(string) bool { return true }
 	neverReadable := func(string) bool { return false }
